@@ -1,0 +1,673 @@
+"""Python wrapper, quantization helpers, and nn.Module/autograd for SM 7.5 Ada FP8 Tensor Core kernels."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+from typing import Literal
+
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load
+
+Mode = Literal["auto", "fused", "cublas"]
+OutDtype = Literal["fp16", "bf16", "fp32"]
+WeightScaleGranularity = Literal["per_tensor", "per_channel", "block128", "group128"]
+ActQuantMode = Literal["none", "per_tensor", "per_token", "block128"]
+
+FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+_EXT = None
+_ROOT = Path(__file__).resolve().parent
+_CSRC = _ROOT / "csrc" / "sm75_fp8_tc.cu"
+
+
+def _default_cuda_home() -> str | None:
+    if "CUDA_HOME" in os.environ:
+        return os.environ["CUDA_HOME"]
+    nvcc = shutil.which("nvcc")
+    if nvcc:
+        return str(Path(nvcc).resolve().parent.parent)
+    for candidate in ("/opt/cuda", "/usr/local/cuda"):
+        if Path(candidate).is_dir():
+            return candidate
+    return None
+
+
+def load_extension(build_dir: Path | None = None, verbose: bool = False):
+    """Compile or load the SM 7.5 Ada FP8 Tensor Core CUDA extension."""
+    global _EXT
+    if _EXT is not None and build_dir is None:
+        return _EXT
+    cuda_home = _default_cuda_home()
+    if cuda_home:
+        os.environ.setdefault("CUDA_HOME", cuda_home)
+    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "7.5")
+    target_build = build_dir or (_ROOT / "build-ext")
+    target_build.mkdir(parents=True, exist_ok=True)
+    ext = load(
+        name="carbons_sm75_fp8_tc_ext",
+        sources=[str(_CSRC)],
+        build_directory=str(target_build),
+        extra_cflags=["-O3", "-std=c++20"],
+        extra_cuda_cflags=[
+            "-O3",
+            "-std=c++20",
+            "-gencode=arch=compute_75,code=sm_75",
+            "--ptxas-options=-v",
+        ],
+        verbose=verbose,
+    )
+    if build_dir is None:
+        _EXT = ext
+    return ext
+
+
+def _fp8_max_finite(fp8_dtype: torch.dtype) -> float:
+    if fp8_dtype == torch.float8_e4m3fn:
+        return 448.0
+    if fp8_dtype == torch.float8_e5m2:
+        return 57344.0
+    raise ValueError(f"Unsupported FP8 dtype: {fp8_dtype}")
+
+
+def quantize_fp8_per_tensor(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a floating-point tensor into FP8 with a single float32 per-tensor scale."""
+    max_val = _fp8_max_finite(fp8_dtype)
+    x_f32 = x.float()
+    amax = x_f32.abs().amax()
+    scale = torch.where(amax > 0.0, amax / max_val, torch.ones_like(amax))
+    q = (x_f32 / scale).clamp(-max_val, max_val).to(fp8_dtype).contiguous()
+    return q, scale.reshape(1).contiguous()
+
+
+def quantize_fp8_per_channel(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    dim: int = -1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor into FP8 reducing amax along `dim` (e.g. dim=1 for [N, K] weights or [M, K] tokens)."""
+    if x.dim() != 2:
+        raise ValueError(f"quantize_fp8_per_channel expects a 2D tensor, got shape {tuple(x.shape)}")
+    max_val = _fp8_max_finite(fp8_dtype)
+    x_f32 = x.float()
+    amax = x_f32.abs().amax(dim=dim, keepdim=True)
+    scale = torch.where(amax > 0.0, amax / max_val, torch.ones_like(amax))
+    q = (x_f32 / scale).clamp(-max_val, max_val).to(fp8_dtype).contiguous()
+    return q, scale.squeeze(dim).contiguous()
+
+
+def quantize_fp8_block128(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    block_m: int = 1,
+    block_k: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D tensor into FP8 with 1x128 (`block_m=1`) or 128x128 (`block_m=128`) block scales."""
+    if x.dim() != 2:
+        raise ValueError(f"quantize_fp8_block128 expects a 2D tensor, got shape {tuple(x.shape)}")
+    if block_k != 128 or block_m not in (1, 128):
+        raise ValueError("quantize_fp8_block128 supports (block_m=1, block_k=128) or (block_m=128, block_k=128)")
+    max_val = _fp8_max_finite(fp8_dtype)
+    rows, cols = x.shape
+    pad_r = ((rows + block_m - 1) // block_m) * block_m - rows
+    pad_c = ((cols + block_k - 1) // block_k) * block_k - cols
+    x_f32 = x.float()
+    if pad_r > 0 or pad_c > 0:
+        x_pad = torch.nn.functional.pad(x_f32, (0, pad_c, 0, pad_r), value=0.0)
+    else:
+        x_pad = x_f32
+
+    rb = x_pad.shape[0] // block_m
+    cb = x_pad.shape[1] // block_k
+    grouped = x_pad.reshape(rb, block_m, cb, block_k)
+    amax = grouped.abs().amax(dim=(1, 3), keepdim=True)
+    scale_4d = torch.where(amax > 0.0, amax / max_val, torch.ones_like(amax))
+    q_pad = (grouped / scale_4d).clamp(-max_val, max_val).reshape(x_pad.shape)
+    q = q_pad[:rows, :cols].to(fp8_dtype).contiguous()
+    scale_2d = scale_4d.reshape(rb, cb).contiguous()
+    return q, scale_2d
+
+
+def unpack_fp8_to_fp16(x: torch.Tensor) -> torch.Tensor:
+    """Losslessly unpack an `E4M3FN` or `E5M2` CUDA tensor into `torch.float16`."""
+    ext = load_extension()
+    x_contig = x if x.is_contiguous() else x.contiguous()
+    return ext.unpack_fp8_to_fp16(x_contig)
+
+
+def _normalize_bias(bias: torch.Tensor | None, n: int) -> torch.Tensor | None:
+    if bias is None:
+        return None
+    if bias.numel() != n:
+        raise ValueError(f"bias length {bias.numel()} does not match output dimension N={n}")
+    b_f32 = bias.float()
+    return b_f32 if b_f32.is_contiguous() else b_f32.contiguous()
+
+
+def _is_block128_scale(scale: torch.Tensor | float | None, outer_dim: int, k_dim: int) -> bool:
+    if not isinstance(scale, torch.Tensor) or scale.dim() != 2:
+        return False
+    if scale.numel() in (1, outer_dim):
+        return False
+    num_kb = (k_dim + 127) // 128
+    ceil_outer = (outer_dim + 127) // 128
+    s0, s1 = scale.shape
+    return (s0 in (outer_dim, ceil_outer) and s1 == num_kb) or (s1 in (outer_dim, ceil_outer) and s0 == num_kb)
+
+
+def _select_auto_outer_mode(m: int, a_dtype: torch.dtype) -> str:
+    # Measured SM 7.5 crossover:
+    # - BF16 W8A16: fused wins for M <= 64 (1.26x-2.84x); cublas wins for M >= 128 (up to 74 TFLOPS).
+    # - FP16 W8A16 & FP8 W8A8: fused wins for M <= 256 (1.18x-2.81x); cublas wins for M >= 512.
+    if a_dtype == torch.bfloat16:
+        return "fused" if m <= 64 else "cublas"
+    return "fused" if m <= 256 else "cublas"
+
+
+def _select_auto_block128_mode(m: int, out_dtype: OutDtype) -> str:
+    # Fused preserves exact FP32 per-block accumulation and wins by 2.3x-4.8x on decode (M <= 128).
+    # For M > 128 with FP16/BF16 output, 2^E row-normalized unpack + cuBLAS wins (35-62 TFLOPS).
+    if out_dtype == "fp32" or m <= 128:
+        return "fused"
+    return "cublas"
+
+
+def _normalize_outer_scale(
+    scale: torch.Tensor | float | None,
+    expected_len: int,
+    name: str,
+) -> tuple[torch.Tensor | None, float]:
+    if scale is None:
+        return None, 1.0
+    if isinstance(scale, (int, float)):
+        return None, float(scale)
+    if scale.numel() == 1:
+        return None, float(scale.item())
+    if scale.numel() == expected_len:
+        s_1d = scale.reshape(expected_len).float()
+        return (s_1d if s_1d.is_contiguous() else s_1d.contiguous()), 1.0
+    raise ValueError(f"{name} shape {tuple(scale.shape)} is incompatible with outer dimension {expected_len}")
+
+
+def turing_fp8_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor | float | None = None,
+    scale_b: torch.Tensor | float | None = None,
+    bias: torch.Tensor | None = None,
+    transpose_b: bool = False,
+    mode: Mode = "auto",
+    out_dtype: OutDtype = "bf16",
+) -> torch.Tensor:
+    """Compute C = (A * scale_a) @ (B * scale_b) [+ bias] (or B.T if transpose_b=True) on SM 7.5 Tensor Cores.
+
+    Supports:
+    - W8A8 (`float8_e4m3fn` / `float8_e5m2` x `float8_e4m3fn` / `float8_e5m2`)
+    - W8A16 (`float16` / `bfloat16` x `float8_e4m3fn` / `float8_e5m2`)
+    - Unscaled, per-tensor, per-channel, and (via automatic delegation) 1x128 / 128x128 block scales.
+    """
+    if a.dim() < 2 or b.dim() != 2:
+        raise ValueError(f"Expected a.dim() >= 2 and b.dim() == 2, got {a.dim()}D and {b.dim()}D")
+
+    orig_a_shape = a.shape
+    k_dim = orig_a_shape[-1]
+    a_2d = a.reshape(-1, k_dim)
+    if not a_2d.is_contiguous():
+        a_2d = a_2d.contiguous()
+    b_2d = b if b.is_contiguous() else b.contiguous()
+
+    m_dim = a_2d.shape[0]
+    n_dim = b_2d.shape[0] if transpose_b else b_2d.shape[1]
+
+    if isinstance(scale_a, torch.Tensor) and a.dim() > 2 and scale_a.shape[:-1] == orig_a_shape[:-1]:
+        scale_a = scale_a.reshape(m_dim, scale_a.shape[-1])
+    elif isinstance(scale_a, torch.Tensor) and a.dim() > 2 and scale_a.shape == orig_a_shape[:-1]:
+        scale_a = scale_a.reshape(m_dim)
+
+    if _is_block128_scale(scale_b, n_dim, k_dim) or _is_block128_scale(scale_a, m_dim, k_dim):
+        if scale_b is None or not _is_block128_scale(scale_b, n_dim, k_dim):
+            # Expand scalar/per-channel scale_b to [ceil(N/128) or N, ceil(K/128)] for block128 kernel
+            num_kb = (k_dim + 127) // 128
+            sb_vec, sb_alpha = _normalize_outer_scale(scale_b, n_dim, "scale_b")
+            if sb_vec is None:
+                ceil_n = (n_dim + 127) // 128
+                sb_shape = (ceil_n, num_kb) if transpose_b else (num_kb, ceil_n)
+                scale_b_blk = torch.full(sb_shape, sb_alpha, device=b.device, dtype=torch.float32)
+            else:
+                if transpose_b:
+                    scale_b_blk = sb_vec.unsqueeze(1).expand(n_dim, num_kb).contiguous()
+                else:
+                    scale_b_blk = sb_vec.unsqueeze(0).expand(num_kb, n_dim).contiguous()
+        else:
+            scale_b_blk = scale_b
+        out_2d = turing_fp8_block128_gemm(
+            a_2d,
+            b_2d,
+            scale_a=scale_a,
+            scale_b=scale_b_blk,
+            bias=bias,
+            transpose_b=transpose_b,
+            mode=mode,
+            out_dtype=out_dtype,
+        )
+        return out_2d.reshape(*orig_a_shape[:-1], n_dim)
+
+    sa_vec, alpha_a = _normalize_outer_scale(scale_a, m_dim, "scale_a")
+    sb_vec, alpha_b = _normalize_outer_scale(scale_b, n_dim, "scale_b")
+    bias_f32 = _normalize_bias(bias, n_dim)
+
+    resolved_mode = _select_auto_outer_mode(m_dim, a_2d.dtype) if mode == "auto" else mode
+    ext = load_extension()
+    out_2d = ext.turing_fp8_gemm_ext(
+        a_2d,
+        b_2d,
+        sa_vec,
+        sb_vec,
+        alpha_a,
+        alpha_b,
+        bias_f32,
+        transpose_b,
+        resolved_mode,
+        out_dtype,
+    )
+    return out_2d.reshape(*orig_a_shape[:-1], n_dim)
+
+
+def turing_fp8_block128_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    scale_a: torch.Tensor | float | None,
+    scale_b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    transpose_b: bool = False,
+    mode: Mode = "auto",
+    out_dtype: OutDtype = "bf16",
+) -> torch.Tensor:
+    """Compute DeepSeek/FP8-standard 1x128 / 128x128 block-scaled GEMM on SM 7.5 Tensor Cores."""
+    if a.dim() < 2 or b.dim() != 2:
+        raise ValueError(f"Expected a.dim() >= 2 and b.dim() == 2, got {a.dim()}D and {b.dim()}D")
+
+    orig_a_shape = a.shape
+    k_dim = orig_a_shape[-1]
+    a_2d = a.reshape(-1, k_dim)
+    if not a_2d.is_contiguous():
+        a_2d = a_2d.contiguous()
+    b_2d = b if b.is_contiguous() else b.contiguous()
+
+    m_dim = a_2d.shape[0]
+    n_dim = b_2d.shape[0] if transpose_b else b_2d.shape[1]
+    num_kb = (k_dim + 127) // 128
+    ceil_n128 = (n_dim + 127) // 128
+
+    if isinstance(scale_a, torch.Tensor) and a.dim() > 2 and scale_a.shape[:-1] == orig_a_shape[:-1]:
+        scale_a = scale_a.reshape(m_dim, scale_a.shape[-1])
+    elif isinstance(scale_a, torch.Tensor) and a.dim() > 2 and scale_a.shape == orig_a_shape[:-1]:
+        scale_a = scale_a.reshape(m_dim)
+
+    # Parse scale_a: scalar/None (0), per-row [M] (1), or 1x128 [M, ceil(K/128)] (2)
+    sa_tensor: torch.Tensor | None = None
+    alpha_a = 1.0
+    a_scale_mode = 0
+    if scale_a is None:
+        a_scale_mode = 0
+        alpha_a = 1.0
+    elif isinstance(scale_a, (int, float)):
+        a_scale_mode = 0
+        alpha_a = float(scale_a)
+    elif scale_a.numel() == 1 and not (m_dim == 1 and num_kb == 1 and scale_a.dim() == 2):
+        a_scale_mode = 0
+        alpha_a = float(scale_a.item())
+    elif scale_a.dim() == 2 and scale_a.shape == (m_dim, num_kb):
+        a_scale_mode = 2
+        sa_f32 = scale_a.float()
+        sa_tensor = sa_f32 if sa_f32.is_contiguous() else sa_f32.contiguous()
+    elif scale_a.numel() == m_dim and (scale_a.dim() == 1 or scale_a.shape == (m_dim, 1)):
+        a_scale_mode = 1
+        sa_f32 = scale_a.reshape(m_dim).float()
+        sa_tensor = sa_f32 if sa_f32.is_contiguous() else sa_f32.contiguous()
+    else:
+        raise ValueError(
+            f"scale_a shape {tuple(scale_a.shape)} must be scalar, ({m_dim},), or ({m_dim}, {num_kb})"
+        )
+
+    if scale_b.dim() != 2:
+        raise ValueError(f"scale_b must be 2D for block128 GEMM, got shape {tuple(scale_b.shape)}")
+    sb_f32 = scale_b.float()
+    sb_contig = sb_f32 if sb_f32.is_contiguous() else sb_f32.contiguous()
+
+    if transpose_b:
+        if sb_contig.shape == (ceil_n128, num_kb):
+            b_is_2d_128 = True
+        elif sb_contig.shape == (n_dim, num_kb):
+            b_is_2d_128 = False
+        else:
+            raise ValueError(
+                f"For transpose_b=True, scale_b shape {tuple(sb_contig.shape)} must be "
+                f"({ceil_n128}, {num_kb}) [128x128] or ({n_dim}, {num_kb}) [1x128]"
+            )
+    else:
+        if sb_contig.shape == (num_kb, ceil_n128):
+            b_is_2d_128 = True
+        elif sb_contig.shape == (num_kb, n_dim):
+            b_is_2d_128 = False
+        else:
+            raise ValueError(
+                f"For transpose_b=False, scale_b shape {tuple(sb_contig.shape)} must be "
+                f"({num_kb}, {ceil_n128}) [128x128] or ({num_kb}, {n_dim}) [1x128]"
+            )
+
+    bias_f32 = _normalize_bias(bias, n_dim)
+    resolved_mode = _select_auto_block128_mode(m_dim, out_dtype) if mode == "auto" else mode
+    ext = load_extension()
+    out_2d = ext.turing_fp8_block128_gemm_ext(
+        a_2d,
+        b_2d,
+        sa_tensor,
+        alpha_a,
+        a_scale_mode,
+        sb_contig,
+        b_is_2d_128,
+        bias_f32,
+        transpose_b,
+        resolved_mode,
+        out_dtype,
+    )
+    return out_2d.reshape(*orig_a_shape[:-1], n_dim)
+
+
+def _quantize_activation(
+    x_2d: torch.Tensor,
+    act_quant: ActQuantMode,
+    act_fp8_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if act_quant == "none":
+        return x_2d, None
+    if act_quant == "per_tensor":
+        return quantize_fp8_per_tensor(x_2d, fp8_dtype=act_fp8_dtype)
+    if act_quant == "per_token":
+        return quantize_fp8_per_channel(x_2d, fp8_dtype=act_fp8_dtype, dim=1)
+    if act_quant == "block128":
+        return quantize_fp8_block128(x_2d, fp8_dtype=act_fp8_dtype, block_m=1, block_k=128)
+    raise ValueError(f"Unsupported act_quant: {act_quant}")
+
+
+def _resolve_out_dtype(x: torch.Tensor, out_dtype: OutDtype | None) -> OutDtype:
+    if out_dtype is not None:
+        return out_dtype
+    if x.dtype == torch.float16:
+        return "fp16"
+    if x.dtype == torch.float32:
+        return "fp32"
+    return "bf16"
+
+
+class TuringFP8FrozenLinearFunction(torch.autograd.Function):
+    """Autograd Function for frozen FP8 Linear weights (supports LoRA dX & bias backward)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight_fp8: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None,
+        scale_granularity: WeightScaleGranularity,
+        act_quant: ActQuantMode,
+        act_fp8_dtype: torch.dtype,
+        mode: Mode,
+        out_dtype: OutDtype,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        n_out, k_in = weight_fp8.shape
+        x_2d = x.reshape(-1, k_in)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        ctx.orig_shape = orig_shape
+        ctx.input_dtype = x.dtype
+        ctx.scale_granularity = scale_granularity
+        ctx.act_quant = act_quant
+        ctx.act_fp8_dtype = act_fp8_dtype
+        ctx.mode = mode
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        ctx.save_for_backward(weight_fp8, weight_scale)
+
+        a_in, scale_a = _quantize_activation(x_2d, act_quant, act_fp8_dtype)
+        if scale_granularity in ("block128", "group128"):
+            out_2d = turing_fp8_block128_gemm(
+                a_in,
+                weight_fp8,
+                scale_a=scale_a,
+                scale_b=weight_scale,
+                bias=bias,
+                transpose_b=True,
+                mode=mode,
+                out_dtype=out_dtype,
+            )
+        else:
+            out_2d = turing_fp8_gemm(
+                a_in,
+                weight_fp8,
+                scale_a=scale_a,
+                scale_b=weight_scale,
+                bias=bias,
+                transpose_b=True,
+                mode=mode,
+                out_dtype=out_dtype,
+            )
+        return out_2d.reshape(*orig_shape[:-1], n_out)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        weight_fp8, weight_scale = ctx.saved_tensors
+        n_out, k_in = weight_fp8.shape
+        dy_2d = grad_output.reshape(-1, n_out)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            dx_out_dtype = _resolve_out_dtype(grad_output, None)
+            if ctx.input_dtype == torch.float16:
+                dx_out_dtype = "fp16"
+            elif ctx.input_dtype == torch.bfloat16:
+                dx_out_dtype = "bf16"
+            elif ctx.input_dtype == torch.float32:
+                dx_out_dtype = "fp32"
+
+            bwd_fp8_dtype = torch.float8_e5m2 if ctx.act_quant != "none" else ctx.act_fp8_dtype
+            scale_gran = ctx.scale_granularity
+
+            if scale_gran == "per_tensor":
+                dy_in, s_dy = _quantize_activation(dy_2d, ctx.act_quant, bwd_fp8_dtype)
+                dx_2d = turing_fp8_gemm(
+                    dy_in,
+                    weight_fp8,
+                    scale_a=s_dy,
+                    scale_b=weight_scale,
+                    transpose_b=False,
+                    mode=ctx.mode,
+                    out_dtype=dx_out_dtype,
+                )
+            elif scale_gran == "per_channel":
+                # In dX = dY @ W, per-output-channel weight_scale [N_out] scales the shared reduction axis N_out:
+                # dX = (dY * weight_scale[None, :]) @ W_fp8
+                dy_scaled = (dy_2d.float() * weight_scale.reshape(1, n_out)).to(
+                    torch.bfloat16 if dy_2d.dtype == torch.bfloat16 else torch.float16
+                )
+                dy_in, s_dy = _quantize_activation(dy_scaled, ctx.act_quant, bwd_fp8_dtype)
+                dx_2d = turing_fp8_gemm(
+                    dy_in,
+                    weight_fp8,
+                    scale_a=s_dy,
+                    scale_b=None,
+                    transpose_b=False,
+                    mode=ctx.mode,
+                    out_dtype=dx_out_dtype,
+                )
+            elif scale_gran == "block128":
+                # weight_scale has shape [ceil(N_out/128), ceil(K_in/128)], matching transpose_b=False [num_kb, ceil_n128]
+                dy_in, s_dy = _quantize_activation(dy_2d, ctx.act_quant, bwd_fp8_dtype)
+                dx_2d = turing_fp8_block128_gemm(
+                    dy_in,
+                    weight_fp8,
+                    scale_a=s_dy,
+                    scale_b=weight_scale,
+                    transpose_b=False,
+                    mode=ctx.mode,
+                    out_dtype=dx_out_dtype,
+                )
+            else:
+                # group128 [N_out, ceil(K_in/128)] varies along K_in in blocks of 128 and every row of N_out;
+                # unpack frozen weight once for exact dX when group128 is used in backward.
+                w_deq = unpack_fp8_to_fp16(weight_fp8).float() * (
+                    weight_scale.repeat_interleave(128, dim=1)[:, :k_in]
+                )
+                dx_2d = (dy_2d.float() @ w_deq).to(
+                    torch.float16
+                    if dx_out_dtype == "fp16"
+                    else (torch.bfloat16 if dx_out_dtype == "bf16" else torch.float32)
+                )
+
+            grad_x = dx_2d.reshape(*ctx.orig_shape)
+
+        grad_bias = None
+        if ctx.has_bias and ctx.needs_input_grad[3]:
+            grad_bias = dy_2d.float().sum(dim=0).to(ctx.bias_dtype)
+
+        return grad_x, None, None, grad_bias, None, None, None, None, None
+
+
+class TuringFP8Linear(nn.Module):
+    """Frozen-weight FP8 Linear layer for SM 7.5 inference and LoRA training (W8A16 & W8A8)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        weight_fp8: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        scale_granularity: WeightScaleGranularity = "per_channel",
+        act_quant: ActQuantMode = "none",
+        act_fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        mode: Mode = "auto",
+        out_dtype: OutDtype | None = None,
+    ) -> None:
+        super().__init__()
+        if weight_fp8.dtype not in FP8_DTYPES:
+            raise ValueError(f"weight_fp8 must be float8_e4m3fn or float8_e5m2, got {weight_fp8.dtype}")
+        if weight_fp8.shape != (out_features, in_features):
+            raise ValueError(
+                f"weight_fp8 shape {tuple(weight_fp8.shape)} != ({out_features}, {in_features})"
+            )
+        self.in_features = in_features
+        self.out_features = out_features
+        self.scale_granularity: WeightScaleGranularity = scale_granularity
+        self.act_quant: ActQuantMode = act_quant
+        self.act_fp8_dtype = act_fp8_dtype
+        self.mode: Mode = mode
+        self.out_dtype: OutDtype | None = out_dtype
+
+        self.register_buffer("weight_fp8", weight_fp8.contiguous())
+        self.register_buffer("weight_scale", weight_scale.float().contiguous())
+        if bias is not None:
+            self.bias = nn.Parameter(bias.detach().clone())
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    def from_linear(
+        cls,
+        linear: nn.Linear,
+        fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        scale_granularity: WeightScaleGranularity = "per_channel",
+        act_quant: ActQuantMode = "none",
+        act_fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+        mode: Mode = "auto",
+        out_dtype: OutDtype | None = None,
+    ) -> "TuringFP8Linear":
+        """Quantize an existing `nn.Linear` into a 2x-compressed `TuringFP8Linear` module."""
+        w = linear.weight.detach()
+        if scale_granularity == "per_tensor":
+            w_fp8, w_scale = quantize_fp8_per_tensor(w, fp8_dtype=fp8_dtype)
+        elif scale_granularity == "per_channel":
+            w_fp8, w_scale = quantize_fp8_per_channel(w, fp8_dtype=fp8_dtype, dim=1)
+        elif scale_granularity == "block128":
+            w_fp8, w_scale = quantize_fp8_block128(w, fp8_dtype=fp8_dtype, block_m=128, block_k=128)
+        elif scale_granularity == "group128":
+            w_fp8, w_scale = quantize_fp8_block128(w, fp8_dtype=fp8_dtype, block_m=1, block_k=128)
+        else:
+            raise ValueError(f"Unsupported scale_granularity: {scale_granularity}")
+
+        return cls(
+            in_features=linear.in_features,
+            out_features=linear.out_features,
+            weight_fp8=w_fp8,
+            weight_scale=w_scale,
+            bias=linear.bias,
+            scale_granularity=scale_granularity,
+            act_quant=act_quant,
+            act_fp8_dtype=act_fp8_dtype,
+            mode=mode,
+            out_dtype=out_dtype,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        resolved_out = _resolve_out_dtype(x, self.out_dtype)
+        if torch.is_grad_enabled() and (
+            x.requires_grad or (self.bias is not None and self.bias.requires_grad)
+        ):
+            return TuringFP8FrozenLinearFunction.apply(
+                x,
+                self.weight_fp8,
+                self.weight_scale,
+                self.bias,
+                self.scale_granularity,
+                self.act_quant,
+                self.act_fp8_dtype,
+                self.mode,
+                resolved_out,
+            )
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        a_in, scale_a = _quantize_activation(x_2d, self.act_quant, self.act_fp8_dtype)
+        if self.scale_granularity in ("block128", "group128"):
+            out_2d = turing_fp8_block128_gemm(
+                a_in,
+                self.weight_fp8,
+                scale_a=scale_a,
+                scale_b=self.weight_scale,
+                bias=self.bias,
+                transpose_b=True,
+                mode=self.mode,
+                out_dtype=resolved_out,
+            )
+        else:
+            out_2d = turing_fp8_gemm(
+                a_in,
+                self.weight_fp8,
+                scale_a=scale_a,
+                scale_b=self.weight_scale,
+                bias=self.bias,
+                transpose_b=True,
+                mode=self.mode,
+                out_dtype=resolved_out,
+            )
+        return out_2d.reshape(*orig_shape[:-1], self.out_features)
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"weight_dtype={self.weight_fp8.dtype}, scale_granularity={self.scale_granularity!r}, "
+            f"act_quant={self.act_quant!r}, mode={self.mode!r}, bias={self.bias is not None}"
+        )
