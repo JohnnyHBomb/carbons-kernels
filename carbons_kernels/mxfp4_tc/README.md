@@ -50,7 +50,7 @@ out = lin(x)
 
 ### 1. Offline SASS & Register-Spill Audit (`sm_75`)
 - **Instruction counts (`carbons_sm75_mxfp4_tc_ext.so`):** `672 HMMA.1688.F32`, `544 IMMA.8816.S8.S8`, `480 LDSM`, `156 LDG.E.128`, `280 STS.128`.
-- **Spills & memory:** **`0` register spill stores (`STL=0`), `0` register spill loads (`LDL=0`), `0` bytes local stack frame** across all 50 kernel specializations; maximum dynamic shared memory is `26.0 KiB` (`< 64 KiB`).
+- **Spills & memory:** **`0` register spill stores (`STL=0`), `0` register spill loads (`LDL=0`), `0` bytes local stack frame** across all 50 kernel specializations; maximum dynamic shared memory is `26.0 KiB` (`< 64 KiB`). Supports `M, N, K <= 2^30` (`int64_t` indexing + `blockIdx.x` decode N-grid, verified on `(1, 80640, 1024)` wide `adaLN` and `(80000, 1024, 1024)` long video sequences).
 
 ### 2. Adversarial Numerical Parity vs IEEE FP32 Reference (`0` Non-Finite Outputs)
 

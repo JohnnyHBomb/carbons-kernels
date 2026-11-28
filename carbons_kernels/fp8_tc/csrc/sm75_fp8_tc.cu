@@ -16,6 +16,7 @@
 namespace {
 
 constexpr int BK = 32;
+constexpr int64_t MAX_DIM = 1LL << 30;
 
 // A_MODE values
 constexpr int A_FP8 = 0;
@@ -957,7 +958,9 @@ void launch_fp8_tc_config(
 
     int grid_m = (M + BM - 1) / BM;
     int grid_n = (N + BN - 1) / BN;
-    int num_ctas = grid_m * grid_n;
+    int64_t num_ctas64 = static_cast<int64_t>(grid_m) * grid_n;
+    TORCH_CHECK(num_ctas64 <= 2147483647LL, "fp8_tc CTA grid exceeds CUDA maxGridSize.x");
+    int num_ctas = static_cast<int>(num_ctas64);
     int num_k_tiles = (K + BK - 1) / BK;
 
     // Choose Split-K (aligned to 4 K-tiles = 128 elements) for skinny-M / small grids
@@ -980,7 +983,7 @@ void launch_fp8_tc_config(
     }
 
     if (split_k == 1) {
-        dim3 grid(num_ctas, 1);
+        dim3 grid(static_cast<unsigned int>(num_ctas), 1);
         kernel<<<grid, THREADS, smem_bytes, stream>>>(
             A_raw, B_u8, scale_a, scale_b, bias_f32, C_out,
             M, N, K, grid_m, grid_n, kt_per_split,
@@ -988,8 +991,9 @@ void launch_fp8_tc_config(
             is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
-        auto ws = torch::empty({split_k, M, N}, f32_opts);
-        dim3 grid(num_ctas, split_k);
+        auto ws = torch::empty(
+            {static_cast<int64_t>(split_k), static_cast<int64_t>(M), static_cast<int64_t>(N)}, f32_opts);
+        dim3 grid(static_cast<unsigned int>(num_ctas), static_cast<unsigned int>(split_k));
         kernel<<<grid, THREADS, smem_bytes, stream>>>(
             A_raw, B_u8, scale_a, scale_b, bias_f32, ws.data_ptr<float>(),
             M, N, K, grid_m, grid_n, kt_per_split,
@@ -1296,8 +1300,8 @@ torch::Tensor turing_fp8_gemm_ext(
     const int64_t b_k = transpose_b ? b.size(1) : b.size(0);
     const int64_t N64 = transpose_b ? b.size(0) : b.size(1);
     TORCH_CHECK(K64 == b_k, "inner K dimension mismatch between a and b");
-    TORCH_CHECK(M64 >= 1 && M64 <= 65536 && N64 >= 1 && N64 <= 65536 && K64 >= 1 && K64 <= 65536,
-                "M, N, K must be within [1, 65536]");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N, K must be within [1, 2^30]");
 
     at::ScalarType out_st = at::kBFloat16;
     const int out_dtype_code = parse_out_dtype(out_dtype, out_st);
@@ -1415,8 +1419,8 @@ torch::Tensor turing_fp8_block128_gemm_ext(
     const int64_t b_k = transpose_b ? b.size(1) : b.size(0);
     const int64_t N64 = transpose_b ? b.size(0) : b.size(1);
     TORCH_CHECK(K64 == b_k, "inner K dimension mismatch between a and b");
-    TORCH_CHECK(M64 >= 1 && M64 <= 65536 && N64 >= 1 && N64 <= 65536 && K64 >= 1 && K64 <= 65536,
-                "M, N, K must be within [1, 65536]");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N, K must be within [1, 2^30]");
 
     const int64_t num_kb = (K64 + 127) / 128;
     const int64_t ceil_n128 = (N64 + 127) / 128;

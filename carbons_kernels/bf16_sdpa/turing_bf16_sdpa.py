@@ -171,17 +171,11 @@ class _CutlassMicroscaledSDPAFunction(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         ext = load_extension()
         s_q, s_k, s_v_heads = ctx.saved_tensors
-        gqa_ratio: int = ctx.gqa_ratio
         h_kv: int = ctx.h_kv
 
-        # Scale grad_output by s_v_heads (chain rule through out = out_fp16 * s_v) then pack to FP16
+        # Pack dO * s_v per Q-head with headroom-safe shift (e_unbiased - 8 + QK scale headroom)
         do_c = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
-        b_sz, h_q, s_len, d_dim = do_c.shape
-        sv_view = s_v_heads.view(b_sz, h_kv, 1, 1)
-        if gqa_ratio > 1:
-            sv_view = sv_view.repeat_interleave(gqa_ratio, dim=1)
-        do_scaled_bf16 = (do_c.float() * sv_view).to(torch.bfloat16).contiguous()
-        do_fp16, s_do = ext.pack_bf16_tensor_pow2(do_scaled_bf16)
+        do_fp16, s_do_heads = ext.pack_do_scaled_per_head_pow2(do_c, s_v_heads, s_q, s_k, h_kv)
 
         dq_fp16, dk_run_fp16, dv_run_fp16 = torch.autograd.grad(
             outputs=ctx.out_fp16,
@@ -190,28 +184,21 @@ class _CutlassMicroscaledSDPAFunction(torch.autograd.Function):
             retain_graph=False,
         )
 
-        s_do_val = float(s_do.item())
-        inv_sq = 1.0 / float(s_q.item())
-        inv_sk = 1.0 / float(s_k.item())
-
-        dq = ext.unpack_fp16_scalar_pow2(dq_fp16.contiguous(), s_do, inv_sq) if ctx.needs_input_grad[0] else None
-
-        dk = None
-        if ctx.needs_input_grad[1]:
-            if gqa_ratio > 1:
-                dk_fp32 = dk_run_fp16.float().view(b_sz, h_kv, gqa_ratio, s_len, d_dim).sum(dim=2)
-                dk = (dk_fp32 * (s_do_val * inv_sk)).to(torch.bfloat16)
-            else:
-                dk = ext.unpack_fp16_scalar_pow2(dk_run_fp16.contiguous(), s_do, inv_sk)
-
-        dv = None
-        if ctx.needs_input_grad[2]:
-            inv_sv = (1.0 / s_v_heads).view(b_sz, h_kv, 1, 1)
-            if gqa_ratio > 1:
-                dv_fp32 = dv_run_fp16.float().view(b_sz, h_kv, gqa_ratio, ctx.v_req.shape[2], d_dim).sum(dim=2)
-            else:
-                dv_fp32 = dv_run_fp16.float()
-            dv = (dv_fp32 * (s_do_val * inv_sv)).to(torch.bfloat16)
+        dq = (
+            ext.unpack_bwd_dq_per_head_pow2(dq_fp16.contiguous(), s_do_heads, s_q)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dk = (
+            ext.unpack_bwd_dkv_per_head_pow2(dk_run_fp16.contiguous(), s_do_heads, s_k, h_kv, False)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        dv = (
+            ext.unpack_bwd_dkv_per_head_pow2(dv_run_fp16.contiguous(), s_do_heads, s_v_heads, h_kv, True)
+            if ctx.needs_input_grad[2]
+            else None
+        )
 
         return dq, dk, dv, None, None
 

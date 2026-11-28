@@ -137,9 +137,16 @@ class TestStackBenchSM75GPU(unittest.TestCase):
         with torch.no_grad():
             ref = run_fp32_block_ref(x, raw, cos, sin, is_causal=True)
 
+        s0_w_vram: float | None = None
         for rung in INFERENCE_RUNG_SPECS:
             with self.subTest(mode="prefill", rung=rung):
                 runner = InferenceBlockRunner(raw, rung, self.device)
+                if rung == "S0_stock_bf16":
+                    s0_w_vram = runner.weight_vram_mib
+                elif rung in ("S1_bf16_tc", "S2a_bf16_sdpa_cutlass", "S2b_bf16_sdpa_flash", "S3_sage_sm75", "S4_woven_bf16"):
+                    assert s0_w_vram is not None
+                    # include_bwd=False keeps static bf16_tc inference weights at ~1.0x raw BF16 (plus tiny row scales)
+                    self.assertLess(runner.weight_vram_mib, s0_w_vram * 1.05)
                 with torch.no_grad():
                     out = runner.forward(x, cos, sin, is_causal=True)
                 p = compute_stack_parity(out, ref)
@@ -217,23 +224,47 @@ class TestStackBenchSM75GPU(unittest.TestCase):
                 bd = runner.measure_breakdown(x_leaf, dy, cos, sin, is_causal=True, warmup=1, samples=2)
                 self.assertGreater(bd.sum_ms, 0.0)
 
-    def test_in_attention_v_outlier_flash_vs_cutlass_bwd_characterization(self) -> None:
-        """Verify `flash` SDPA backward stays 100% finite on direct 8e4 V-head spikes where `cutlass_microscaled` overflows FP16."""
+    def test_in_attention_v_outlier_flash_and_cutlass_bwd_parity(self) -> None:
+        """Verify both `flash` and headroom-safe `cutlass_microscaled` backward stay 100% finite on direct 8e4 V spikes."""
+        from benchmarks.stack_bench import fp32_sdpa_reference
         from carbons_kernels.bf16_sdpa import turing_bf16_sdpa
 
-        q0 = torch.randn(1, 32, 256, 128, device=self.device, dtype=torch.bfloat16)
-        k0 = torch.randn(1, 8, 256, 128, device=self.device, dtype=torch.bfloat16)
-        v0 = torch.randn(1, 8, 256, 128, device=self.device, dtype=torch.bfloat16)
-        v0[:, 0, 5, :16] = 8.0e4
-        dy = torch.randn(1, 32, 256, 128, device=self.device, dtype=torch.bfloat16)
+        for focused_qk in (False, True):
+            q0 = torch.randn(1, 32, 256, 128, device=self.device, dtype=torch.bfloat16)
+            k0 = torch.randn(1, 8, 256, 128, device=self.device, dtype=torch.bfloat16)
+            v0 = torch.randn(1, 8, 256, 128, device=self.device, dtype=torch.bfloat16)
+            v0[:, 0, 5, :16] = 8.0e4
+            if focused_qk:
+                # Focused queries attending strongly to outlier token 5 (pushes dK > 350k where old e-14 shift overflowed)
+                q0[:, 0:4, 6:128, :8] = 2.0
+                k0[:, 0, 5, :8] = 2.0
+                # Also inject an 8e4 Q spike on another head to test cross-head scale headroom
+                q0[:, 8, 10, :16] = 8.0e4
+            dy = torch.randn(1, 32, 256, 128, device=self.device, dtype=torch.bfloat16)
 
-        qf = q0.clone().detach().requires_grad_(True)
-        kf = k0.clone().detach().requires_grad_(True)
-        vf = v0.clone().detach().requires_grad_(True)
-        turing_bf16_sdpa(qf, kf, vf, is_causal=True, mode="flash").backward(dy)
-        for g in (qf.grad, kf.grad, vf.grad):
-            self.assertIsNotNone(g)
-            self.assertEqual(int((~torch.isfinite(g.float())).sum().item()), 0)
+            q_ref = q0.float().detach().requires_grad_(True)
+            k_ref = k0.float().detach().requires_grad_(True)
+            v_ref = v0.float().detach().requires_grad_(True)
+            out_ref = fp32_sdpa_reference(q_ref, k_ref, v_ref, is_causal=True)
+            out_ref.backward(dy.float())
+
+            for mode in ("flash", "cutlass_microscaled"):
+                with self.subTest(focused_qk=focused_qk, mode=mode):
+                    qf = q0.clone().detach().requires_grad_(True)
+                    kf = k0.clone().detach().requires_grad_(True)
+                    vf = v0.clone().detach().requires_grad_(True)
+                    out = turing_bf16_sdpa(qf, kf, vf, is_causal=True, mode=mode)
+                    out.backward(dy)
+                    for name, g, ref_g in (
+                        ("out", out, out_ref),
+                        ("dq", qf.grad, q_ref.grad),
+                        ("dk", kf.grad, k_ref.grad),
+                        ("dv", vf.grad, v_ref.grad),
+                    ):
+                        self.assertIsNotNone(g)
+                        p = compute_stack_parity(g, ref_g)
+                        self.assertEqual(p.non_finite, 0, f"{mode} focused={focused_qk} {name} non-finite={p.non_finite}")
+                        self.assertGreater(p.cosine, 0.998, f"{mode} focused={focused_qk} {name} cosine={p.cosine}")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,7 @@ out = fp8_linear(x.requires_grad_(True))
 ## Qualified SM 7.5 Measurements (200 W TITAN RTX)
 
 - **SASS Audit (`carbons_sm75_fp8_tc_ext.so`):** `1,632 HMMA.1688.F32`, `784 LDSM`, `250 LDG.E.128`, `368 STS.128`, **`0` register spills (`STL=0, LDL=0`)** across all 52 device functions.
-- **Adversarial Parity (`tests/test_fp8_tc.py`):** `10/10` test suites pass (`256/256` bit-exact `E4M3FN` & `E5M2` byte unpack, pure FP8 subnormal matrices with zero flushing, `1e14` / `1e-16` extreme scale products, `1e15` BF16 activation outliers, prime/unaligned `NT` & `NN` shapes, `1×128` & `128×128` block scales, `0` non-finite outputs, `< 1e-5` FP32 relative Frobenius error).
+- **Adversarial Parity (`tests/test_fp8_tc.py`):** `11/11` test suites pass (`256/256` bit-exact `E4M3FN` & `E5M2` byte unpack, pure FP8 subnormal matrices with zero flushing, `1e14` / `1e-16` extreme scale products, `1e15` BF16 activation outliers, prime/unaligned `NT` & `NN` shapes, `>65,536` DiT shapes `(1, 80640, 1024)` & `(80000, 1024, 1024)` up to `2^30`, `1×128` & `128×128` block scales, `0` non-finite outputs, `< 1e-5` FP32 relative Frobenius error).
 - **Decode vs Prefill Crossover (`N=K=4096` W8A16, ABBA `n=30`):**
   - `FP16 × E4M3`: **`fused` wins by `1.83×–2.60×` over `cublas` for `M=1..64`** (`0.074–0.110 ms`, up to `228 GB/s` effective FP8 weight bandwidth) and `1.22×–1.23×` at `M=128..256`; `cublas` edges ahead at `M >= 512` (`0.354 ms` vs `0.358 ms`).
   - `BF16 × E4M3`: **`fused` wins by `1.41×–2.57×` over `cublas` for `M=1..64`** (`0.077–0.145 ms`); `cublas` wins at `M >= 128` (`0.207 ms` vs `0.242 ms`).

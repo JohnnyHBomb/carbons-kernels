@@ -57,6 +57,17 @@ __device__ __forceinline__ int compute_f32_shift(float max_abs_val) {
     return shift < -126 ? -126 : (shift > 113 ? 113 : shift);
 }
 
+__device__ __forceinline__ int compute_f32_headroom_shift(float max_abs_val) {
+    uint32_t bits = __float_as_uint(max_abs_val) & 0x7FFFFFFFu;
+    if (bits == 0u) {
+        return 0;
+    }
+    int biased = static_cast<int>(bits >> 23);
+    int e_unbiased = (biased == 0) ? -126 : (biased - 127);
+    int shift = e_unbiased - 8;
+    return shift < -126 ? -126 : (shift > 119 ? 119 : shift);
+}
+
 __device__ __forceinline__ uint16_t vec8_max_abs(const Bf16Vec8& v) {
     uint16_t m0 = max(static_cast<uint16_t>(v.u[0] & 0x7FFFu), static_cast<uint16_t>(v.u[1] & 0x7FFFu));
     uint16_t m1 = max(static_cast<uint16_t>(v.u[2] & 0x7FFFu), static_cast<uint16_t>(v.u[3] & 0x7FFFu));
@@ -1377,6 +1388,196 @@ __global__ __launch_bounds__(256) void unpack_fp16_scalar_scale_to_bf16_kernel(
     }
 }
 
+__global__ __launch_bounds__(256) void pack_do_per_q_head_bf16_to_fp16_kernel(
+    const uint16_t* __restrict__ do_bf16,
+    const float* __restrict__ kv_head_scales,
+    const float* __restrict__ s_q_ptr,
+    const float* __restrict__ s_k_ptr,
+    half* __restrict__ do_fp16,
+    float* __restrict__ do_head_scales,
+    int num_q_heads_total,
+    int H_q,
+    int H_kv,
+    int gqa_ratio,
+    int64_t elems_per_head) {
+
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_inv;
+
+    const int bh_q = blockIdx.x;
+    if (bh_q >= num_q_heads_total) return;
+    const int tid = threadIdx.x;
+
+    const int b = bh_q / H_q;
+    const int h_q = bh_q % H_q;
+    const int bh_kv = b * H_kv + (h_q / gqa_ratio);
+    const float sv = __ldg(kv_head_scales + bh_kv);
+
+    const uint16_t* h_in = do_bf16 + static_cast<int64_t>(bh_q) * elems_per_head;
+    half* h_out = do_fp16 + static_cast<int64_t>(bh_q) * elems_per_head;
+    const bool aligned8 = ((elems_per_head & 7) == 0);
+    const int64_t vec_n = aligned8 ? (elems_per_head >> 3) : 0;
+
+    uint16_t m = 0u;
+    for (int64_t i = tid; i < vec_n; i += 256) {
+        Bf16Vec8 v = *reinterpret_cast<const Bf16Vec8*>(h_in + (i << 3));
+        m = max(m, vec8_max_abs(v));
+    }
+    for (int64_t tail = (vec_n << 3) + tid; tail < elems_per_head; tail += 256) {
+        m = max(m, static_cast<uint16_t>(h_in[tail] & 0x7FFFu));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+        const float max_scaled = bf16_bits_to_f32(gm) * sv;
+        int shift = compute_f32_headroom_shift(max_scaled);
+        const float qk_prod = (*s_q_ptr) * (*s_k_ptr);
+        if (qk_prod > 0.0f) {
+            const int qk_exp = (static_cast<int>(__float_as_uint(qk_prod) >> 23) & 0xFF) - 127;
+            int extra = qk_exp + 22;
+            extra = extra < 0 ? 0 : (extra > 14 ? 14 : extra);
+            shift += extra;
+            if (shift > 126) shift = 126;
+        }
+        do_head_scales[bh_q] = exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+
+    const float inv_s = s_inv;
+    for (int64_t i = tid; i < vec_n; i += 256) {
+        Bf16Vec8 v = *reinterpret_cast<const Bf16Vec8*>(h_in + (i << 3));
+        __half2 h0 = __floats2half2_rn((bf16_bits_to_f32(v.u[0]) * sv) * inv_s, (bf16_bits_to_f32(v.u[1]) * sv) * inv_s);
+        __half2 h1 = __floats2half2_rn((bf16_bits_to_f32(v.u[2]) * sv) * inv_s, (bf16_bits_to_f32(v.u[3]) * sv) * inv_s);
+        __half2 h2 = __floats2half2_rn((bf16_bits_to_f32(v.u[4]) * sv) * inv_s, (bf16_bits_to_f32(v.u[5]) * sv) * inv_s);
+        __half2 h3 = __floats2half2_rn((bf16_bits_to_f32(v.u[6]) * sv) * inv_s, (bf16_bits_to_f32(v.u[7]) * sv) * inv_s);
+        uint4 out;
+        out.x = *reinterpret_cast<uint32_t*>(&h0);
+        out.y = *reinterpret_cast<uint32_t*>(&h1);
+        out.z = *reinterpret_cast<uint32_t*>(&h2);
+        out.w = *reinterpret_cast<uint32_t*>(&h3);
+        *reinterpret_cast<uint4*>(h_out + (i << 3)) = out;
+    }
+    for (int64_t tail = (vec_n << 3) + tid; tail < elems_per_head; tail += 256) {
+        h_out[tail] = __float2half_rn((bf16_bits_to_f32(h_in[tail]) * sv) * inv_s);
+    }
+}
+
+__global__ __launch_bounds__(256) void unpack_bwd_dq_per_head_to_bf16_kernel(
+    const half* __restrict__ dq_fp16,
+    const float* __restrict__ do_head_scales,
+    const float* __restrict__ s_q_ptr,
+    __nv_bfloat16* __restrict__ dq_bf16,
+    int64_t elems_per_q_head,
+    int64_t total_elems,
+    bool aligned8) {
+
+    const float inv_sq = 1.0f / (*s_q_ptr);
+    const int64_t vec_n = aligned8 ? (total_elems >> 3) : 0;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx < vec_n) {
+        const int64_t elem0 = idx << 3;
+        const int bh_q = static_cast<int>(elem0 / elems_per_q_head);
+        const float s = __ldg(do_head_scales + bh_q) * inv_sq;
+
+        uint4 raw = *reinterpret_cast<const uint4*>(dq_fp16 + elem0);
+        const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+        float2 f0 = __half22float2(h2[0]);
+        float2 f1 = __half22float2(h2[1]);
+        float2 f2 = __half22float2(h2[2]);
+        float2 f3 = __half22float2(h2[3]);
+        Bf16Vec8 out = pack_f32x8_to_bf16(
+            f0.x * s, f0.y * s, f1.x * s, f1.y * s,
+            f2.x * s, f2.y * s, f3.x * s, f3.y * s);
+        *reinterpret_cast<Bf16Vec8*>(dq_bf16 + elem0) = out;
+    } else {
+        const int64_t elem = (vec_n << 3) + (idx - vec_n);
+        if (elem < total_elems) {
+            const int bh_q = static_cast<int>(elem / elems_per_q_head);
+            const float s = __ldg(do_head_scales + bh_q) * inv_sq;
+            dq_bf16[elem] = __float2bfloat16_rn(__half2float(dq_fp16[elem]) * s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void unpack_bwd_dkv_gqa_to_bf16_kernel(
+    const half* __restrict__ dkv_run_fp16,
+    const float* __restrict__ do_head_scales,
+    const float* __restrict__ denom_scales,
+    bool denom_is_per_kv_head,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int H_q,
+    int H_kv,
+    int gqa_ratio,
+    int64_t elems_per_head,
+    int64_t total_kv_elems,
+    bool aligned8) {
+
+    const int64_t vec_n = aligned8 ? (total_kv_elems >> 3) : 0;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx < vec_n) {
+        const int64_t elem0 = idx << 3;
+        const int bh_kv = static_cast<int>(elem0 / elems_per_head);
+        const int64_t within = elem0 - static_cast<int64_t>(bh_kv) * elems_per_head;
+        const int b = bh_kv / H_kv;
+        const int h_kv = bh_kv % H_kv;
+        const int base_bh_q = b * H_q + h_kv * gqa_ratio;
+        const float inv_denom = 1.0f / (denom_is_per_kv_head ? __ldg(denom_scales + bh_kv) : (*denom_scales));
+
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int g = 0; g < gqa_ratio; ++g) {
+            const int bh_q = base_bh_q + g;
+            const float s_do = __ldg(do_head_scales + bh_q);
+            uint4 raw = *reinterpret_cast<const uint4*>(
+                dkv_run_fp16 + static_cast<int64_t>(bh_q) * elems_per_head + within);
+            const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
+            float2 f0 = __half22float2(h2[0]);
+            float2 f1 = __half22float2(h2[1]);
+            float2 f2 = __half22float2(h2[2]);
+            float2 f3 = __half22float2(h2[3]);
+            acc[0] = fmaf(f0.x, s_do, acc[0]);
+            acc[1] = fmaf(f0.y, s_do, acc[1]);
+            acc[2] = fmaf(f1.x, s_do, acc[2]);
+            acc[3] = fmaf(f1.y, s_do, acc[3]);
+            acc[4] = fmaf(f2.x, s_do, acc[4]);
+            acc[5] = fmaf(f2.y, s_do, acc[5]);
+            acc[6] = fmaf(f3.x, s_do, acc[6]);
+            acc[7] = fmaf(f3.y, s_do, acc[7]);
+        }
+        Bf16Vec8 out = pack_f32x8_to_bf16(
+            acc[0] * inv_denom, acc[1] * inv_denom, acc[2] * inv_denom, acc[3] * inv_denom,
+            acc[4] * inv_denom, acc[5] * inv_denom, acc[6] * inv_denom, acc[7] * inv_denom);
+        *reinterpret_cast<Bf16Vec8*>(out_bf16 + elem0) = out;
+    } else {
+        const int64_t elem = (vec_n << 3) + (idx - vec_n);
+        if (elem < total_kv_elems) {
+            const int bh_kv = static_cast<int>(elem / elems_per_head);
+            const int64_t within = elem - static_cast<int64_t>(bh_kv) * elems_per_head;
+            const int b = bh_kv / H_kv;
+            const int h_kv = bh_kv % H_kv;
+            const int base_bh_q = b * H_q + h_kv * gqa_ratio;
+            const float inv_denom = 1.0f / (denom_is_per_kv_head ? __ldg(denom_scales + bh_kv) : (*denom_scales));
+            float sum = 0.0f;
+            for (int g = 0; g < gqa_ratio; ++g) {
+                const int bh_q = base_bh_q + g;
+                const float s_do = __ldg(do_head_scales + bh_q);
+                sum = fmaf(
+                    __half2float(dkv_run_fp16[static_cast<int64_t>(bh_q) * elems_per_head + within]),
+                    s_do,
+                    sum);
+            }
+            out_bf16[elem] = __float2bfloat16_rn(sum * inv_denom);
+        }
+    }
+}
+
 // ============================================================================
 // 4. Fused BF16 RMSNorm Forward & Backward (LDG.E.128 / STG.E.128 + FP32 Acc)
 // ============================================================================
@@ -2172,6 +2373,116 @@ torch::Tensor unpack_fp16_scalar_pow2(
     return out_bf16;
 }
 
+std::tuple<torch::Tensor, torch::Tensor> pack_do_scaled_per_head_pow2(
+    const torch::Tensor& do_bf16,
+    const torch::Tensor& kv_head_scales,
+    const torch::Tensor& s_q_tensor,
+    const torch::Tensor& s_k_tensor,
+    int64_t H_kv64) {
+    TORCH_CHECK(do_bf16.is_cuda() && do_bf16.scalar_type() == at::kBFloat16 && do_bf16.dim() == 4 && do_bf16.is_contiguous(),
+                "do_bf16 must be 4D contiguous CUDA bfloat16");
+    TORCH_CHECK(kv_head_scales.is_cuda() && kv_head_scales.scalar_type() == at::kFloat && kv_head_scales.is_contiguous(),
+                "kv_head_scales must be contiguous CUDA float32");
+    TORCH_CHECK(s_q_tensor.is_cuda() && s_k_tensor.is_cuda(), "s_q_tensor and s_k_tensor must be CUDA tensors");
+    c10::cuda::CUDAGuard device_guard(do_bf16.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int B = static_cast<int>(do_bf16.size(0));
+    const int H_q = static_cast<int>(do_bf16.size(1));
+    const int H_kv = static_cast<int>(H_kv64);
+    const int gqa_ratio = H_q / H_kv;
+    const int num_q_heads_total = B * H_q;
+    const int64_t elems_per_head = do_bf16.size(2) * do_bf16.size(3);
+
+    auto do_fp16 = torch::empty_like(do_bf16, do_bf16.options().dtype(at::kHalf));
+    auto do_head_scales = torch::empty({static_cast<int64_t>(num_q_heads_total)}, do_bf16.options().dtype(at::kFloat));
+
+    pack_do_per_q_head_bf16_to_fp16_kernel<<<static_cast<unsigned int>(num_q_heads_total), 256, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(do_bf16.data_ptr<at::BFloat16>()),
+        kv_head_scales.data_ptr<float>(),
+        s_q_tensor.data_ptr<float>(),
+        s_k_tensor.data_ptr<float>(),
+        reinterpret_cast<half*>(do_fp16.data_ptr<at::Half>()),
+        do_head_scales.data_ptr<float>(),
+        num_q_heads_total,
+        H_q,
+        H_kv,
+        gqa_ratio,
+        elems_per_head);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {do_fp16, do_head_scales};
+}
+
+torch::Tensor unpack_bwd_dq_per_head_pow2(
+    const torch::Tensor& dq_fp16,
+    const torch::Tensor& do_head_scales,
+    const torch::Tensor& s_q_tensor) {
+    TORCH_CHECK(dq_fp16.is_cuda() && dq_fp16.scalar_type() == at::kHalf && dq_fp16.dim() == 4 && dq_fp16.is_contiguous(),
+                "dq_fp16 must be 4D contiguous CUDA float16");
+    c10::cuda::CUDAGuard device_guard(dq_fp16.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int64_t elems_per_q_head = dq_fp16.size(2) * dq_fp16.size(3);
+    const int64_t total_elems = dq_fp16.numel();
+    const bool aligned8 = ((elems_per_q_head & 7) == 0);
+    const int64_t total_work = aligned8 ? (total_elems >> 3) : total_elems;
+    const int64_t blocks64 = (total_work + 255) / 256;
+    TORCH_CHECK(blocks64 <= 2147483647LL, "unpack_bwd_dq grid exceeds CUDA maxGridSize.x");
+
+    auto out_bf16 = torch::empty_like(dq_fp16, dq_fp16.options().dtype(at::kBFloat16));
+    unpack_bwd_dq_per_head_to_bf16_kernel<<<static_cast<unsigned int>(blocks64), 256, 0, stream>>>(
+        reinterpret_cast<const half*>(dq_fp16.data_ptr<at::Half>()),
+        do_head_scales.data_ptr<float>(),
+        s_q_tensor.data_ptr<float>(),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr<at::BFloat16>()),
+        elems_per_q_head,
+        total_elems,
+        aligned8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out_bf16;
+}
+
+torch::Tensor unpack_bwd_dkv_per_head_pow2(
+    const torch::Tensor& dkv_run_fp16,
+    const torch::Tensor& do_head_scales,
+    const torch::Tensor& denom_scales,
+    int64_t H_kv64,
+    bool denom_is_per_kv_head) {
+    TORCH_CHECK(dkv_run_fp16.is_cuda() && dkv_run_fp16.scalar_type() == at::kHalf && dkv_run_fp16.dim() == 4 && dkv_run_fp16.is_contiguous(),
+                "dkv_run_fp16 must be 4D contiguous CUDA float16");
+    c10::cuda::CUDAGuard device_guard(dkv_run_fp16.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int64_t B64 = dkv_run_fp16.size(0);
+    const int H_q = static_cast<int>(dkv_run_fp16.size(1));
+    const int64_t S_kv64 = dkv_run_fp16.size(2);
+    const int64_t D64 = dkv_run_fp16.size(3);
+    const int H_kv = static_cast<int>(H_kv64);
+    const int gqa_ratio = H_q / H_kv;
+    const int64_t elems_per_head = S_kv64 * D64;
+    const int64_t total_kv_elems = B64 * H_kv64 * elems_per_head;
+    const bool aligned8 = ((elems_per_head & 7) == 0);
+    const int64_t total_work = aligned8 ? (total_kv_elems >> 3) : total_kv_elems;
+    const int64_t blocks64 = (total_work + 255) / 256;
+    TORCH_CHECK(blocks64 <= 2147483647LL, "unpack_bwd_dkv grid exceeds CUDA maxGridSize.x");
+
+    auto out_bf16 = torch::empty({B64, H_kv64, S_kv64, D64}, dkv_run_fp16.options().dtype(at::kBFloat16));
+    unpack_bwd_dkv_gqa_to_bf16_kernel<<<static_cast<unsigned int>(blocks64), 256, 0, stream>>>(
+        reinterpret_cast<const half*>(dkv_run_fp16.data_ptr<at::Half>()),
+        do_head_scales.data_ptr<float>(),
+        denom_scales.data_ptr<float>(),
+        denom_is_per_kv_head,
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr<at::BFloat16>()),
+        H_q,
+        H_kv,
+        gqa_ratio,
+        elems_per_head,
+        total_kv_elems,
+        aligned8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out_bf16;
+}
+
 std::tuple<torch::Tensor, torch::Tensor> turing_bf16_rmsnorm_fwd(
     const torch::Tensor& x,
     const torch::Tensor& weight,
@@ -2381,8 +2692,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sm75_bf16_flash_bwd", &sm75_bf16_flash_bwd, "SM 7.5 micro-scaled BF16 FlashAttention-2 backward");
     m.def("pack_bf16_tensor_pow2", &pack_bf16_tensor_pow2, "Lossless 2^E BF16->FP16 tensor pack");
     m.def("pack_v_per_head_pow2", &pack_v_per_head_pow2, "Lossless per-head 2^E BF16->FP16 V pack");
+    m.def("pack_do_scaled_per_head_pow2", &pack_do_scaled_per_head_pow2, "Headroom-safe per-head 2^E dO*s_v pack");
     m.def("unpack_fp16_per_head_pow2", &unpack_fp16_per_head_pow2, "Per-head 2^E FP16->BF16 output unpack");
     m.def("unpack_fp16_scalar_pow2", &unpack_fp16_scalar_pow2, "Scalar 2^E FP16->BF16 unpack");
+    m.def("unpack_bwd_dq_per_head_pow2", &unpack_bwd_dq_per_head_pow2, "Per-head 2^E FP16->BF16 dQ unpack");
+    m.def("unpack_bwd_dkv_per_head_pow2", &unpack_bwd_dkv_per_head_pow2, "Per-head GQA-reduced 2^E FP16->BF16 dK/dV unpack");
     m.def("turing_bf16_rmsnorm_fwd", &turing_bf16_rmsnorm_fwd, "SM 7.5 fused BF16 RMSNorm forward");
     m.def("turing_bf16_rmsnorm_bwd", &turing_bf16_rmsnorm_bwd, "SM 7.5 fused BF16 RMSNorm backward");
     m.def("turing_bf16_swiglu_fwd", &turing_bf16_swiglu_fwd, "SM 7.5 fused BF16 SwiGLU forward");

@@ -398,6 +398,33 @@ class TestFP8GpuParity(unittest.TestCase):
                 self.assertEqual(pm_bwd.non_finite, 0)
                 self.assertLess(pm_bwd.rel_frob, 0.12, f"Linear bwd gran={gran} act={act_quant}: {pm_bwd}")
 
+    def test_above_65536_wide_adaln_and_long_video_shapes(self) -> None:
+        # Wide adaLN: M=1, N=80640, K=1024
+        x_wide = torch.randn(1, 1024, device=self.device, dtype=torch.bfloat16)
+        w_wide_q, sw_wide = quantize_fp8_per_channel(
+            torch.randn(80640, 1024, device=self.device, dtype=torch.float32) * (1.0 / 32.0), dim=1
+        )
+        ref_wide = _ref_fp8_outer_gemm(x_wide, w_wide_q, None, sw_wide, transpose_b=True)
+        for mode in ("fused", "cublas"):
+            out_w = turing_fp8_gemm(x_wide, w_wide_q, None, sw_wide, transpose_b=True, mode=mode, out_dtype="bf16")
+            pm_w = compute_parity(out_w, ref_wide)
+            self.assertEqual(pm_w.non_finite, 0)
+            self.assertLess(pm_w.rel_frob, 5e-3)
+        del x_wide, w_wide_q, sw_wide, ref_wide
+        torch.cuda.empty_cache()
+
+        # Long video sequence: M=80000, N=1024, K=1024
+        x_long = torch.randn(80000, 1024, device=self.device, dtype=torch.bfloat16)
+        w_long_q, sw_long = quantize_fp8_per_channel(
+            torch.randn(1024, 1024, device=self.device, dtype=torch.float32) * (1.0 / 32.0), dim=1
+        )
+        ref_long = _ref_fp8_outer_gemm(x_long, w_long_q, None, sw_long, transpose_b=True)
+        for mode in ("fused", "cublas"):
+            out_l = turing_fp8_gemm(x_long, w_long_q, None, sw_long, transpose_b=True, mode=mode, out_dtype="bf16")
+            pm_l = compute_parity(out_l, ref_long)
+            self.assertEqual(pm_l.non_finite, 0)
+            self.assertLess(pm_l.rel_frob, 5e-3)
+
 
 if __name__ == "__main__":
     unittest.main()
