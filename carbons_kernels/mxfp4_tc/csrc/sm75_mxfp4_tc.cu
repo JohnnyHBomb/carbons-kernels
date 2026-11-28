@@ -19,6 +19,8 @@
 
 namespace {
 
+constexpr int64_t MAX_DIM = 1LL << 30;
+
 enum class ActType : int {
     FP16 = 0,
     BF16 = 1,
@@ -673,8 +675,8 @@ __global__ __launch_bounds__(128) void sm75_mxfp4_hmma_decode_kernel(
     const int lane = tid & 31;
     const int warp_n = warp_id * 16;
 
-    const int cta_m = blockIdx.x * BM;
-    const int cta_n = blockIdx.y * BN;
+    const int cta_n = blockIdx.x * BN;
+    const int cta_m = blockIdx.y * BM;
     const int split_id = blockIdx.z;
 
     const int num_k_tiles = (K + BK - 1) / BK;
@@ -1315,8 +1317,8 @@ __global__ __launch_bounds__(128) void sm75_mxfp4_imma_decode_kernel(
     const int lane = tid & 31;
     const int warp_n = warp_id * 16;
 
-    const int cta_m = blockIdx.x * BM;
-    const int cta_n = blockIdx.y * BN;
+    const int cta_n = blockIdx.x * BN;
+    const int cta_m = blockIdx.y * BM;
     const int split_id = blockIdx.z;
 
     const int num_k_tiles = (K + BK - 1) / BK;
@@ -1594,14 +1596,14 @@ __global__ __launch_bounds__(256) void quantize_act_s8_padded_kernel(
     constexpr int THREADS_PER_BLK = IS_NVFP4 ? 2 : 4;  // 16 or 32 elems per block
     constexpr int BLKS_PER_CTA = 256 / THREADS_PER_BLK;
     const int num_a_blks = K_pad / (IS_NVFP4 ? 16 : 32);
-    const int linear_blk = blockIdx.x * BLKS_PER_CTA + (threadIdx.x / THREADS_PER_BLK);
-    const int total_blks = M_pad * num_a_blks;
+    const int64_t linear_blk = static_cast<int64_t>(blockIdx.x) * BLKS_PER_CTA + (threadIdx.x / THREADS_PER_BLK);
+    const int64_t total_blks = static_cast<int64_t>(M_pad) * num_a_blks;
     if (linear_blk >= total_blks) {
         return;
     }
 
-    const int row = linear_blk / num_a_blks;
-    const int blk = linear_blk % num_a_blks;
+    const int row = static_cast<int>(linear_blk / num_a_blks);
+    const int blk = static_cast<int>(linear_blk % num_a_blks);
     const int lane_in_blk = threadIdx.x % THREADS_PER_BLK;
     const int col = blk * (IS_NVFP4 ? 16 : 32) + lane_in_blk * 8;
 
@@ -1930,13 +1932,13 @@ __global__ __launch_bounds__(256) void pack_mxfp4_cuda_kernel(
     uint8_t* __restrict__ scale_e8m0,
     int N, int K, int K_packed, int num_blocks) {
 
-    const int block_linear = blockIdx.x * 64 + (threadIdx.x >> 2);
-    const int total_blocks = N * num_blocks;
+    const int64_t block_linear = static_cast<int64_t>(blockIdx.x) * 64 + (threadIdx.x >> 2);
+    const int64_t total_blocks = static_cast<int64_t>(N) * num_blocks;
     if (block_linear >= total_blocks) {
         return;
     }
-    const int row = block_linear / num_blocks;
-    const int blk = block_linear % num_blocks;
+    const int row = static_cast<int>(block_linear / num_blocks);
+    const int blk = static_cast<int>(block_linear % num_blocks);
     const int lane4 = threadIdx.x & 3;
     const int col = blk * 32 + lane4 * 8;
 
@@ -1995,13 +1997,13 @@ __global__ __launch_bounds__(256) void pack_nvfp4_cuda_kernel(
     uint8_t* __restrict__ scale_e4m3,
     int N, int K, int K_packed, int num_blocks) {
 
-    const int block_linear = blockIdx.x * 128 + (threadIdx.x >> 1);
-    const int total_blocks = N * num_blocks;
+    const int64_t block_linear = static_cast<int64_t>(blockIdx.x) * 128 + (threadIdx.x >> 1);
+    const int64_t total_blocks = static_cast<int64_t>(N) * num_blocks;
     if (block_linear >= total_blocks) {
         return;
     }
-    const int row = block_linear / num_blocks;
-    const int blk = block_linear % num_blocks;
+    const int row = static_cast<int>(block_linear / num_blocks);
+    const int blk = static_cast<int>(block_linear % num_blocks);
     const int lane2 = threadIdx.x & 1;
     const int col = blk * 16 + lane2 * 8;
 
@@ -2068,17 +2070,17 @@ void launch_hmma_path(
             int grid_m = (M + BM_DEC - 1) / BM_DEC;
             int grid_n = (N + BN - 1) / BN;
             int num_k_tiles = (K + BK - 1) / BK;
-            int base_ctas = grid_m * grid_n;
+            int64_t base_ctas = static_cast<int64_t>(grid_m) * grid_n;
             int split_k = 1;
             if (base_ctas < 288 && num_k_tiles >= 8) {
-                split_k = std::min({8, num_k_tiles / 4, std::max(1, (360 + base_ctas - 1) / base_ctas)});
+                split_k = std::min({8, num_k_tiles / 4, std::max(1, static_cast<int>((360 + base_ctas - 1) / base_ctas))});
             }
             constexpr size_t smem_bytes =
                 sizeof(half) * (2 * BM_DEC * BK + 2 * BN * BK) +
                 sizeof(float) * (2 * SCALE_BLOCKS * (BN + BM_DEC));
 
             if (split_k == 1) {
-                dim3 grid(grid_m, grid_n, 1);
+                dim3 grid(static_cast<unsigned int>(grid_n), static_cast<unsigned int>(grid_m), 1);
                 sm75_mxfp4_hmma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, false>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
@@ -2086,8 +2088,10 @@ void launch_hmma_path(
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
                 int tiles_per_split = (num_k_tiles + split_k - 1) / split_k;
-                auto partial = torch::empty({split_k, M, N}, c.options().dtype(at::kFloat));
-                dim3 grid(grid_m, grid_n, split_k);
+                auto partial = torch::empty(
+                    {static_cast<int64_t>(split_k), static_cast<int64_t>(M), static_cast<int64_t>(N)},
+                    c.options().dtype(at::kFloat));
+                dim3 grid(static_cast<unsigned int>(grid_n), static_cast<unsigned int>(grid_m), static_cast<unsigned int>(split_k));
                 sm75_mxfp4_hmma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, true>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, partial.data_ptr<float>(), OutType::FP32, nullptr, 0,
@@ -2114,8 +2118,10 @@ void launch_hmma_path(
             sizeof(float) * (2 * SCALE_BLOCKS * (BN + BM));
         int grid_m = (M + BM - 1) / BM;
         int grid_n = (N + BN - 1) / BN;
+        int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+        TORCH_CHECK(grid_ctas <= 2147483647LL, "mxfp4_tc CTA grid exceeds CUDA maxGridSize.x");
         sm75_mxfp4_hmma_prefill_kernel<BM, BN, WM, WN, THREADS, IS_NVFP4, ACT_T>
-            <<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+            <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
                 M, N, K, K_packed, scale_stride, grid_m, grid_n, aligned_a, aligned_w);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2126,8 +2132,10 @@ void launch_hmma_path(
             sizeof(float) * (2 * SCALE_BLOCKS * (BN + BM));
         int grid_m = (M + BM - 1) / BM;
         int grid_n = (N + BN - 1) / BN;
+        int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+        TORCH_CHECK(grid_ctas <= 2147483647LL, "mxfp4_tc CTA grid exceeds CUDA maxGridSize.x");
         sm75_mxfp4_hmma_prefill_kernel<BM, BN, WM, WN, THREADS, IS_NVFP4, ACT_T>
-            <<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+            <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
                 M, N, K, K_packed, scale_stride, grid_m, grid_n, aligned_a, aligned_w);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2157,17 +2165,17 @@ void launch_imma_path(
             int grid_m = (M + BM_DEC - 1) / BM_DEC;
             int grid_n = (N + BN - 1) / BN;
             int num_k_tiles = (K + BK - 1) / BK;
-            int base_ctas = grid_m * grid_n;
+            int64_t base_ctas = static_cast<int64_t>(grid_m) * grid_n;
             int split_k = 1;
             if (base_ctas < 288 && num_k_tiles >= 8) {
-                split_k = std::min({8, num_k_tiles / 4, std::max(1, (360 + base_ctas - 1) / base_ctas)});
+                split_k = std::min({8, num_k_tiles / 4, std::max(1, static_cast<int>((360 + base_ctas - 1) / base_ctas))});
             }
             constexpr size_t smem_bytes =
                 sizeof(uint8_t) * (2 * BM_DEC * BK + 2 * BN * BK) +
                 sizeof(float) * (2 * SCALE_BLOCKS * (BN + BM_DEC));
 
             if (split_k == 1) {
-                dim3 grid(grid_m, grid_n, 1);
+                dim3 grid(static_cast<unsigned int>(grid_n), static_cast<unsigned int>(grid_m), 1);
                 sm75_mxfp4_imma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, false>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
@@ -2175,8 +2183,10 @@ void launch_imma_path(
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
                 int tiles_per_split = (num_k_tiles + split_k - 1) / split_k;
-                auto partial = torch::empty({split_k, M, N}, c.options().dtype(at::kFloat));
-                dim3 grid(grid_m, grid_n, split_k);
+                auto partial = torch::empty(
+                    {static_cast<int64_t>(split_k), static_cast<int64_t>(M), static_cast<int64_t>(N)},
+                    c.options().dtype(at::kFloat));
+                dim3 grid(static_cast<unsigned int>(grid_n), static_cast<unsigned int>(grid_m), static_cast<unsigned int>(split_k));
                 sm75_mxfp4_imma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, true>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, partial.data_ptr<float>(), OutType::FP32, nullptr, 0,
@@ -2207,7 +2217,9 @@ void launch_imma_path(
     auto scale_a = torch::empty({num_a_blks, M_pad}, c.options().dtype(at::kFloat));
 
     constexpr int BLKS_PER_CTA = IS_NVFP4 ? 128 : 64;
-    const unsigned int q_grid = static_cast<unsigned int>((M_pad * num_a_blks + BLKS_PER_CTA - 1) / BLKS_PER_CTA);
+    const int64_t q_grid64 = (static_cast<int64_t>(M_pad) * num_a_blks + BLKS_PER_CTA - 1) / BLKS_PER_CTA;
+    TORCH_CHECK(q_grid64 <= 2147483647LL, "mxfp4_tc activation quantize grid exceeds CUDA maxGridSize.x");
+    const unsigned int q_grid = static_cast<unsigned int>(q_grid64);
     quantize_act_s8_padded_kernel<IS_NVFP4, ACT_T><<<q_grid, 256, 0, stream>>>(
         a_ptr, a_s8.data_ptr<uint8_t>(), scale_a.data_ptr<float>(),
         M, K, M_pad, K_pad, aligned_a);
@@ -2219,8 +2231,10 @@ void launch_imma_path(
             sizeof(float) * (2 * SCALE_BLOCKS * BN);
         int grid_m = M_pad / BM;
         int grid_n = (N + BN - 1) / BN;
+        int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+        TORCH_CHECK(grid_ctas <= 2147483647LL, "mxfp4_tc CTA grid exceeds CUDA maxGridSize.x");
         sm75_mxfp4_imma_prefill_kernel<BM, BN, WM, WN, THREADS, IS_NVFP4>
-            <<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+            <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_s8.data_ptr<uint8_t>(), scale_a.data_ptr<float>(),
                 w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
                 M, N, K, M_pad, K_pad, K_packed, scale_stride, grid_m, grid_n, aligned_w_prefill);
@@ -2232,8 +2246,10 @@ void launch_imma_path(
             sizeof(float) * (2 * SCALE_BLOCKS * BN);
         int grid_m = M_pad / BM;
         int grid_n = (N + BN - 1) / BN;
+        int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+        TORCH_CHECK(grid_ctas <= 2147483647LL, "mxfp4_tc CTA grid exceeds CUDA maxGridSize.x");
         sm75_mxfp4_imma_prefill_kernel<BM, BN, WM, WN, THREADS, IS_NVFP4>
-            <<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+            <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_s8.data_ptr<uint8_t>(), scale_a.data_ptr<float>(),
                 w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
                 M, N, K, M_pad, K_pad, K_packed, scale_stride, grid_m, grid_n, aligned_w_prefill);
@@ -2275,7 +2291,7 @@ torch::Tensor run_fp4_gemm_common(
                 "w_fp4 shape[1] must equal ceil(K / 2)");
     TORCH_CHECK(scale_w.size(0) == N64 && scale_w.size(1) >= expected_scales,
                 "scale_w shape mismatch against [N, ceil(K / block_size)]");
-    TORCH_CHECK(M64 >= 1 && M64 <= 1048576 && N64 >= 1 && N64 <= 65536 && K64 >= 1 && K64 <= 65536,
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
                 "M, N, K out of supported bounds");
     TORCH_CHECK(mode == "hmma" || mode == "imma", "mode must be 'hmma' or 'imma'");
 
@@ -2395,20 +2411,24 @@ torch::Tensor run_fp4_gemm_common(
 std::tuple<torch::Tensor, torch::Tensor> pack_mxfp4_cuda(const torch::Tensor& weight) {
     TORCH_CHECK(weight.is_cuda() && weight.dim() == 2 && weight.is_contiguous(),
                 "weight must be 2D contiguous CUDA tensor [N, K]");
-    const int N = static_cast<int>(weight.size(0));
-    const int K = static_cast<int>(weight.size(1));
-    TORCH_CHECK(N >= 1 && K >= 1, "N and K must be >= 1");
+    const int64_t N64 = weight.size(0);
+    const int64_t K64 = weight.size(1);
+    TORCH_CHECK(N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM, "N and K must be within [1, 2^30]");
+    const int N = static_cast<int>(N64);
+    const int K = static_cast<int>(K64);
 
     c10::cuda::CUDAGuard device_guard(weight.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
     const int K_packed = (K + 1) / 2;
     const int num_blocks = (K + 31) / 32;
-    auto w_fp4 = torch::empty({N, K_packed}, weight.options().dtype(at::kByte));
-    auto scale_e8m0 = torch::empty({N, num_blocks}, weight.options().dtype(at::kByte));
+    auto w_fp4 = torch::empty({N64, static_cast<int64_t>(K_packed)}, weight.options().dtype(at::kByte));
+    auto scale_e8m0 = torch::empty({N64, static_cast<int64_t>(num_blocks)}, weight.options().dtype(at::kByte));
 
-    const int total_blocks = N * num_blocks;
-    const unsigned int grid = static_cast<unsigned int>((total_blocks + 63) / 64);
+    const int64_t total_blocks = N64 * num_blocks;
+    const int64_t grid64 = (total_blocks + 63) / 64;
+    TORCH_CHECK(grid64 <= 2147483647LL, "pack_mxfp4_cuda grid exceeds CUDA maxGridSize.x");
+    const unsigned int grid = static_cast<unsigned int>(grid64);
 
     if (weight.scalar_type() == at::kHalf) {
         pack_mxfp4_cuda_kernel<ActType::FP16><<<grid, 256, 0, stream>>>(
@@ -2434,9 +2454,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> pack_nvfp4_cuda(
     const c10::optional<torch::Tensor>& global_scale_opt) {
     TORCH_CHECK(weight.is_cuda() && weight.dim() == 2 && weight.is_contiguous(),
                 "weight must be 2D contiguous CUDA tensor [N, K]");
-    const int N = static_cast<int>(weight.size(0));
-    const int K = static_cast<int>(weight.size(1));
-    TORCH_CHECK(N >= 1 && K >= 1, "N and K must be >= 1");
+    const int64_t N64 = weight.size(0);
+    const int64_t K64 = weight.size(1);
+    TORCH_CHECK(N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM, "N and K must be within [1, 2^30]");
+    const int N = static_cast<int>(N64);
+    const int K = static_cast<int>(K64);
 
     c10::cuda::CUDAGuard device_guard(weight.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -2452,11 +2474,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> pack_nvfp4_cuda(
 
     const int K_packed = (K + 1) / 2;
     const int num_blocks = (K + 15) / 16;
-    auto w_fp4 = torch::empty({N, K_packed}, weight.options().dtype(at::kByte));
-    auto scale_u8 = torch::empty({N, num_blocks}, weight.options().dtype(at::kByte));
+    auto w_fp4 = torch::empty({N64, static_cast<int64_t>(K_packed)}, weight.options().dtype(at::kByte));
+    auto scale_u8 = torch::empty({N64, static_cast<int64_t>(num_blocks)}, weight.options().dtype(at::kByte));
 
-    const int total_blocks = N * num_blocks;
-    const unsigned int grid = static_cast<unsigned int>((total_blocks + 127) / 128);
+    const int64_t total_blocks = N64 * num_blocks;
+    const int64_t grid64 = (total_blocks + 127) / 128;
+    TORCH_CHECK(grid64 <= 2147483647LL, "pack_nvfp4_cuda grid exceeds CUDA maxGridSize.x");
+    const unsigned int grid = static_cast<unsigned int>(grid64);
 
     if (weight.scalar_type() == at::kHalf) {
         pack_nvfp4_cuda_kernel<ActType::FP16><<<grid, 256, 0, stream>>>(

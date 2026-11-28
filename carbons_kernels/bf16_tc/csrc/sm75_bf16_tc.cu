@@ -14,6 +14,7 @@
 namespace {
 
 constexpr int BK = 32;
+constexpr int64_t MAX_DIM = 1LL << 30;
 
 struct alignas(16) Bf16Vec8 {
     uint16_t u[8];
@@ -154,14 +155,14 @@ __global__ __launch_bounds__(256) void quantize_bf16_rowmajor_k32_kernel(
     float* __restrict__ out_scales,
     int rows, int cols, int rows_pad, int cols_pad, bool aligned8) {
 
-    const int tile_idx = blockIdx.x * 64 + (threadIdx.x >> 2);
+    const int64_t tile_idx = static_cast<int64_t>(blockIdx.x) * 64 + (threadIdx.x >> 2);
     const int num_k_tiles = cols_pad / BK;
-    const int total_tiles = rows_pad * num_k_tiles;
+    const int64_t total_tiles = static_cast<int64_t>(rows_pad) * num_k_tiles;
     if (tile_idx >= total_tiles) {
         return;
     }
-    const int row = tile_idx / num_k_tiles;
-    const int kt = tile_idx % num_k_tiles;
+    const int row = static_cast<int>(tile_idx / num_k_tiles);
+    const int kt = static_cast<int>(tile_idx % num_k_tiles);
     const int lane4 = threadIdx.x & 3;
     const int col = kt * BK + lane4 * 8;
 
@@ -190,8 +191,9 @@ __global__ __launch_bounds__(256) void quantize_bf16_transpose_kn_to_nk_k32_kern
     __shared__ uint16_t tile_bf16[32][33];
     __shared__ half tile_fp16[32][33];
 
-    const int bn = blockIdx.x;
-    const int bk = blockIdx.y;
+    const int grid_n = N_pad / 32;
+    const int bn = static_cast<int>(blockIdx.x % static_cast<unsigned int>(grid_n));
+    const int bk = static_cast<int>(blockIdx.x / static_cast<unsigned int>(grid_n));
     const int tx = threadIdx.x & 31;
     const int ty = threadIdx.x >> 5;
 
@@ -1227,7 +1229,9 @@ void launch_pre_vec32_config(
     }
     int grid_m = M_pad / BM;
     int grid_n = N_pad / BN;
-    kernel<<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+    int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+    TORCH_CHECK(grid_ctas <= 2147483647LL, "pre_vec32 CTA grid exceeds CUDA maxGridSize.x");
+    kernel<<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
         A_fp16, B_nk_fp16, scale_A, scale_B, C, M, N, M_pad, N_pad, K_pad, grid_m, grid_n);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1241,12 +1245,13 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_matrix_k32(
         int rows_pad = ((rows + row_align - 1) / row_align) * row_align;
         int cols_pad = ((cols + BK - 1) / BK) * BK;
         int num_k_tiles = cols_pad / BK;
-        auto fp16_t = torch::empty({rows_pad, cols_pad}, mat.options().dtype(at::kHalf));
-        auto scales_t = torch::empty({num_k_tiles, rows_pad}, mat.options().dtype(at::kFloat));
-        int total_tiles = rows_pad * num_k_tiles;
-        int blocks = (total_tiles + 63) / 64;
+        auto fp16_t = torch::empty({static_cast<int64_t>(rows_pad), static_cast<int64_t>(cols_pad)}, mat.options().dtype(at::kHalf));
+        auto scales_t = torch::empty({static_cast<int64_t>(num_k_tiles), static_cast<int64_t>(rows_pad)}, mat.options().dtype(at::kFloat));
+        int64_t total_tiles = static_cast<int64_t>(rows_pad) * num_k_tiles;
+        int64_t blocks64 = (total_tiles + 63) / 64;
+        TORCH_CHECK(blocks64 <= 2147483647LL, "quantize_matrix_k32 grid exceeds CUDA maxGridSize.x");
         bool aligned8 = ((reinterpret_cast<uintptr_t>(ptr) % 16) == 0) && ((cols % 8) == 0);
-        quantize_bf16_rowmajor_k32_kernel<<<blocks, 256, 0, stream>>>(
+        quantize_bf16_rowmajor_k32_kernel<<<static_cast<unsigned int>(blocks64), 256, 0, stream>>>(
             ptr, reinterpret_cast<half*>(fp16_t.data_ptr<at::Half>()), scales_t.data_ptr<float>(),
             rows, cols, rows_pad, cols_pad, aligned8);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1257,10 +1262,11 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_matrix_k32(
         int N_pad = ((N + row_align - 1) / row_align) * row_align;
         int K_pad = ((K + BK - 1) / BK) * BK;
         int num_k_tiles = K_pad / BK;
-        auto fp16_t = torch::empty({N_pad, K_pad}, mat.options().dtype(at::kHalf));
-        auto scales_t = torch::empty({num_k_tiles, N_pad}, mat.options().dtype(at::kFloat));
-        dim3 grid(N_pad / 32, num_k_tiles);
-        quantize_bf16_transpose_kn_to_nk_k32_kernel<<<grid, 256, 0, stream>>>(
+        auto fp16_t = torch::empty({static_cast<int64_t>(N_pad), static_cast<int64_t>(K_pad)}, mat.options().dtype(at::kHalf));
+        auto scales_t = torch::empty({static_cast<int64_t>(num_k_tiles), static_cast<int64_t>(N_pad)}, mat.options().dtype(at::kFloat));
+        int64_t total_blocks = static_cast<int64_t>(N_pad / 32) * num_k_tiles;
+        TORCH_CHECK(total_blocks <= 2147483647LL, "transpose quantize grid exceeds CUDA maxGridSize.x");
+        quantize_bf16_transpose_kn_to_nk_k32_kernel<<<static_cast<unsigned int>(total_blocks), 256, 0, stream>>>(
             ptr, reinterpret_cast<half*>(fp16_t.data_ptr<at::Half>()), scales_t.data_ptr<float>(),
             K, N, K_pad, N_pad);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1425,7 +1431,9 @@ void launch_vec32_config(
     }
     int grid_m = (M + BM - 1) / BM;
     int grid_n = (N + BN - 1) / BN;
-    kernel<<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+    int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+    TORCH_CHECK(grid_ctas <= 2147483647LL, "vec32 CTA grid exceeds CUDA maxGridSize.x");
+    kernel<<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
         A, B, C, M, N, K, grid_m, grid_n, aligned_a, aligned_b);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1447,7 +1455,9 @@ void launch_tile_config(
     }
     int grid_m = (M + BM - 1) / BM;
     int grid_n = (N + BN - 1) / BN;
-    kernel<<<grid_m * grid_n, THREADS, smem_bytes, stream>>>(
+    int64_t grid_ctas = static_cast<int64_t>(grid_m) * grid_n;
+    TORCH_CHECK(grid_ctas <= 2147483647LL, "tile CTA grid exceeds CUDA maxGridSize.x");
+    kernel<<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
         A, B, C, M, N, K, grid_m, grid_n, aligned_a, aligned_b);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1482,17 +1492,367 @@ void dispatch_fused_kernel(
     }
 }
 
+// ============================================================================
+// Shared-Scale Tensor Core LoRA Device Kernels & Helpers (SM 7.5 HMMA / cuBLAS)
+// ============================================================================
+
+enum class LoRADtype : int {
+    BF16 = 0,
+    FP16 = 1,
+    FP32 = 2,
+};
+
+LoRADtype parse_lora_dtype(at::ScalarType st) {
+    if (st == at::kBFloat16) return LoRADtype::BF16;
+    if (st == at::kHalf) return LoRADtype::FP16;
+    if (st == at::kFloat) return LoRADtype::FP32;
+    TORCH_CHECK(false, "LoRA tensor dtype must be bfloat16, float16, or float32");
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> prepack_bf16_weight(
+__device__ __forceinline__ int compute_f32_shift(float max_abs_val) {
+    uint32_t bits = __float_as_uint(max_abs_val) & 0x7FFFFFFFu;
+    if (bits == 0u) {
+        return 0;
+    }
+    int biased = static_cast<int>(bits >> 23);
+    int e_unbiased = (biased == 0) ? -126 : (biased - 127);
+    int shift = e_unbiased - 14;
+    return shift < -126 ? -126 : (shift > 113 ? 113 : shift);
+}
+
+__device__ __forceinline__ float load_lora_elem(const void* ptr, size_t idx, LoRADtype dt) {
+    if (dt == LoRADtype::BF16) {
+        return bf16_bits_to_f32(static_cast<const uint16_t*>(ptr)[idx]);
+    }
+    if (dt == LoRADtype::FP16) {
+        return __half2float(static_cast<const half*>(ptr)[idx]);
+    }
+    return static_cast<const float*>(ptr)[idx];
+}
+
+__device__ __forceinline__ void store_lora_elem(void* ptr, size_t idx, float v, LoRADtype dt) {
+    if (dt == LoRADtype::BF16) {
+        static_cast<__nv_bfloat16*>(ptr)[idx] = __float2bfloat16_rn(v);
+    } else if (dt == LoRADtype::FP16) {
+        static_cast<half*>(ptr)[idx] = __float2half_rn(v);
+    } else {
+        static_cast<float*>(ptr)[idx] = v;
+    }
+}
+
+__global__ __launch_bounds__(256) void quantize_lora_rowscale_padded_kernel(
+    const void* __restrict__ in_ptr,
+    LoRADtype dt,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int rows, int cols, int rows_pad, int cols_pad) {
+
+    __shared__ float warp_max[8];
+    __shared__ float s_inv;
+
+    const int row = blockIdx.x;
+    if (row >= rows_pad) return;
+    const int tid = threadIdx.x;
+    half* r_out = out_fp16 + static_cast<size_t>(row) * cols_pad;
+
+    if (row >= rows) {
+        for (int c = tid; c < cols_pad; c += 256) {
+            r_out[c] = __float2half(0.0f);
+        }
+        if (tid == 0) row_scales[row] = 0.0f;
+        return;
+    }
+
+    const size_t row_off = static_cast<size_t>(row) * cols;
+    float m_abs = 0.0f;
+    for (int c = tid; c < cols; c += 256) {
+        m_abs = fmaxf(m_abs, fabsf(load_lora_elem(in_ptr, row_off + c, dt)));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        m_abs = fmaxf(m_abs, __shfl_xor_sync(0xffffffffu, m_abs, mask));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m_abs;
+    __syncthreads();
+    if (tid == 0) {
+        float gm = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = fmaxf(gm, warp_max[w]);
+        int shift = compute_f32_shift(gm);
+        row_scales[row] = (gm == 0.0f) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+    for (int c = tid; c < cols_pad; c += 256) {
+        float v = (c < cols) ? (load_lora_elem(in_ptr, row_off + c, dt) * inv_s) : 0.0f;
+        r_out[c] = __float2half_rn(v);
+    }
+}
+
+__global__ __launch_bounds__(64) void finalize_and_pack_u_rowscale_kernel(
+    const float* __restrict__ in_raw_f32,
+    const float* __restrict__ row_s,
+    const float* __restrict__ col_s,
+    float extra_scalar,
+    float* __restrict__ save_u_f32,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_scales,
+    int M, int r, int r_pad) {
+
+    __shared__ float warp_max[2];
+    __shared__ float s_inv;
+
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x;
+    const float rs = __ldg(row_s + m) * extra_scalar;
+    const float* r_in = in_raw_f32 + static_cast<size_t>(m) * r_pad;
+    half* r_out = out_fp16 + static_cast<size_t>(m) * r_pad;
+
+    float m_abs = 0.0f;
+    for (int j = tid; j < r_pad; j += 64) {
+        float val = (j < r) ? (r_in[j] * (rs * __ldg(col_s + j))) : 0.0f;
+        if (save_u_f32 != nullptr && j < r) {
+            save_u_f32[static_cast<size_t>(m) * r + j] = val;
+        }
+        m_abs = fmaxf(m_abs, fabsf(val));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        m_abs = fmaxf(m_abs, __shfl_xor_sync(0xffffffffu, m_abs, mask));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m_abs;
+    __syncthreads();
+    if (tid == 0) {
+        float gm = fmaxf(warp_max[0], warp_max[1]);
+        int shift = compute_f32_shift(gm);
+        out_scales[m] = (gm == 0.0f) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+    for (int j = tid; j < r_pad; j += 64) {
+        float val = (j < r) ? (r_in[j] * (rs * __ldg(col_s + j))) : 0.0f;
+        r_out[j] = __float2half_rn(val * inv_s);
+    }
+}
+
+__global__ __launch_bounds__(256) void pack_mr_colscale_kernel(
+    const float* __restrict__ in_f32,
+    int in_stride,
+    const float* __restrict__ row_m1,
+    const float* __restrict__ row_m2,
+    const float* __restrict__ col_m,
+    float scalar_scale,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_col_scales,
+    int M, int r, int r_pad) {
+
+    __shared__ float warp_max[8];
+    __shared__ float s_inv;
+
+    const int j = blockIdx.x;
+    if (j >= r_pad) return;
+    const int tid = threadIdx.x;
+
+    if (j >= r) {
+        for (int m = tid; m < M; m += 256) {
+            out_fp16[static_cast<size_t>(m) * r_pad + j] = __float2half(0.0f);
+        }
+        if (tid == 0) out_col_scales[j] = 0.0f;
+        return;
+    }
+
+    const float c_mul = scalar_scale * (col_m != nullptr ? __ldg(col_m + j) : 1.0f);
+    float m_abs = 0.0f;
+    for (int m = tid; m < M; m += 256) {
+        float rm = __ldg(row_m1 + m) * (row_m2 != nullptr ? __ldg(row_m2 + m) : 1.0f);
+        float v = in_f32[static_cast<size_t>(m) * in_stride + j] * (c_mul * rm);
+        m_abs = fmaxf(m_abs, fabsf(v));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        m_abs = fmaxf(m_abs, __shfl_xor_sync(0xffffffffu, m_abs, mask));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m_abs;
+    __syncthreads();
+    if (tid == 0) {
+        float gm = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = fmaxf(gm, warp_max[w]);
+        int shift = compute_f32_shift(gm);
+        out_col_scales[j] = (gm == 0.0f) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+    for (int m = tid; m < M; m += 256) {
+        float rm = __ldg(row_m1 + m) * (row_m2 != nullptr ? __ldg(row_m2 + m) : 1.0f);
+        float v = in_f32[static_cast<size_t>(m) * in_stride + j] * (c_mul * rm);
+        out_fp16[static_cast<size_t>(m) * r_pad + j] = __float2half_rn(v * inv_s);
+    }
+}
+
+__global__ __launch_bounds__(256) void pack_lora_b_colscale_kernel(
+    const void* __restrict__ b_ptr,
+    LoRADtype dt,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_col_scales,
+    int N, int r, int r_pad) {
+
+    __shared__ float warp_max[8];
+    __shared__ float s_inv;
+
+    const int j = blockIdx.x;
+    if (j >= r_pad) return;
+    const int tid = threadIdx.x;
+
+    if (j >= r) {
+        for (int n = tid; n < N; n += 256) {
+            out_fp16[static_cast<size_t>(n) * r_pad + j] = __float2half(0.0f);
+        }
+        if (tid == 0) out_col_scales[j] = 0.0f;
+        return;
+    }
+
+    float m_abs = 0.0f;
+    for (int n = tid; n < N; n += 256) {
+        float v = load_lora_elem(b_ptr, static_cast<size_t>(n) * r + j, dt);
+        m_abs = fmaxf(m_abs, fabsf(v));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        m_abs = fmaxf(m_abs, __shfl_xor_sync(0xffffffffu, m_abs, mask));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m_abs;
+    __syncthreads();
+    if (tid == 0) {
+        float gm = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = fmaxf(gm, warp_max[w]);
+        int shift = compute_f32_shift(gm);
+        out_col_scales[j] = (gm == 0.0f) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+    for (int n = tid; n < N; n += 256) {
+        float v = load_lora_elem(b_ptr, static_cast<size_t>(n) * r + j, dt);
+        out_fp16[static_cast<size_t>(n) * r_pad + j] = __float2half_rn(v * inv_s);
+    }
+}
+
+__global__ __launch_bounds__(256) void pack_lora_a_colscale_kernel(
+    const void* __restrict__ a_ptr,
+    LoRADtype dt,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_col_scales,
+    int r, int r_pad, int K) {
+
+    const int k = blockIdx.x * 256 + threadIdx.x;
+    if (k >= K) return;
+
+    float m_abs = 0.0f;
+    for (int j = 0; j < r; ++j) {
+        float v = load_lora_elem(a_ptr, static_cast<size_t>(j) * K + k, dt);
+        m_abs = fmaxf(m_abs, fabsf(v));
+    }
+    int shift = compute_f32_shift(m_abs);
+    out_col_scales[k] = (m_abs == 0.0f) ? 0.0f : exp2_clamped(shift);
+    const float inv_s = exp2_clamped(-shift);
+
+    for (int j = 0; j < r; ++j) {
+        float v = load_lora_elem(a_ptr, static_cast<size_t>(j) * K + k, dt);
+        out_fp16[static_cast<size_t>(j) * K + k] = __float2half_rn(v * inv_s);
+    }
+    for (int j = r; j < r_pad; ++j) {
+        out_fp16[static_cast<size_t>(j) * K + k] = __float2half(0.0f);
+    }
+}
+
+__global__ __launch_bounds__(256) void fused_base_lora_epilogue_kernel(
+    const float* __restrict__ c_base_f32,
+    const uint16_t* __restrict__ y_base_bf16,
+    const float* __restrict__ s_a1,
+    const float* __restrict__ s_b1,
+    const float* __restrict__ c_lora_f32,
+    const float* __restrict__ s_a2,
+    const float* __restrict__ s_b2,
+    float lora_scaling,
+    const void* __restrict__ bias_ptr,
+    LoRADtype bias_dt,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int M, int N) {
+
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * N;
+    if (idx >= total) return;
+
+    const int m = static_cast<int>(idx / N);
+    const int n = static_cast<int>(idx % N);
+
+    float v = c_lora_f32[idx] * (lora_scaling * __ldg(s_a2 + m) * __ldg(s_b2 + n));
+    if (c_base_f32 != nullptr) {
+        v += c_base_f32[idx] * (__ldg(s_a1 + m) * __ldg(s_b1 + n));
+    } else if (y_base_bf16 != nullptr) {
+        v += bf16_bits_to_f32(y_base_bf16[idx]);
+    }
+    if (bias_ptr != nullptr) {
+        v += load_lora_elem(bias_ptr, static_cast<size_t>(n), bias_dt);
+    }
+    out_bf16[idx] = __float2bfloat16_rn(v);
+}
+
+__global__ __launch_bounds__(256) void rescale_lora_grad_cast_kernel(
+    const float* __restrict__ raw_f32,
+    int raw_stride,
+    const float* __restrict__ scales,
+    bool is_col_scale,
+    void* __restrict__ out_grad,
+    LoRADtype out_dt,
+    int rows, int cols) {
+
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = static_cast<size_t>(rows) * cols;
+    if (idx >= total) return;
+
+    const int r = static_cast<int>(idx / cols);
+    const int c = static_cast<int>(idx % cols);
+    const float s = __ldg(scales + (is_col_scale ? c : r));
+    const float v = raw_f32[static_cast<size_t>(r) * raw_stride + c] * s;
+    store_lora_elem(out_grad, idx, v, out_dt);
+}
+
+std::tuple<torch::Tensor, torch::Tensor> quantize_lora_rowscale_padded(
+    const torch::Tensor& mat, int rows_pad, int cols_pad, cudaStream_t stream) {
+    const int rows = static_cast<int>(mat.size(0));
+    const int cols = static_cast<int>(mat.size(1));
+    LoRADtype dt = parse_lora_dtype(mat.scalar_type());
+    auto fp16_t = torch::empty(
+        {static_cast<int64_t>(rows_pad), static_cast<int64_t>(cols_pad)}, mat.options().dtype(at::kHalf));
+    auto scales_t = torch::empty({static_cast<int64_t>(rows_pad)}, mat.options().dtype(at::kFloat));
+    quantize_lora_rowscale_padded_kernel<<<static_cast<unsigned int>(rows_pad), 256, 0, stream>>>(
+        mat.data_ptr(), dt,
+        reinterpret_cast<half*>(fp16_t.data_ptr<at::Half>()),
+        scales_t.data_ptr<float>(),
+        rows, cols, rows_pad, cols_pad);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {fp16_t, scales_t};
+}
+
+}
+
+std::tuple<torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>> prepack_bf16_weight(
     const torch::Tensor& weight_nk,
-    const std::string& mode) {
+    const std::string& mode,
+    bool include_bwd) {
     TORCH_CHECK(weight_nk.is_cuda(), "weight_nk must be a CUDA tensor");
     TORCH_CHECK(weight_nk.scalar_type() == at::kBFloat16, "weight_nk must be torch.bfloat16");
     TORCH_CHECK(weight_nk.dim() == 2 && weight_nk.is_contiguous(), "weight_nk must be 2D contiguous [N, K]");
     const int64_t N64 = weight_nk.size(0);
     const int64_t K64 = weight_nk.size(1);
-    TORCH_CHECK(N64 >= 1 && N64 <= 65536 && K64 >= 1 && K64 <= 65536, "N, K must be within [1, 65536]");
+    TORCH_CHECK(N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM, "N, K must be within [1, 2^30]");
 
     c10::cuda::CUDAGuard device_guard(weight_nk.device());
     cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
@@ -1501,10 +1861,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> prepack_b
 
     if (mode == "prescaled_vec32") {
         auto [w_nt_fp16, s_w_nt] = quantize_matrix_k32(weight_nk, false, 128, stream);
+        if (!include_bwd) {
+            return {w_nt_fp16, s_w_nt, c10::nullopt, c10::nullopt};
+        }
         auto [w_nn_fp16, s_w_nn] = quantize_matrix_k32(weight_nk, true, 128, stream);
         return {w_nt_fp16, s_w_nt, w_nn_fp16, s_w_nn};
     } else if (mode == "rowcol_cublas") {
         auto [w_nt_fp16, s_w_nt] = quantize_rowscale(weight_nk, stream);
+        if (!include_bwd) {
+            return {w_nt_fp16, s_w_nt, c10::nullopt, c10::nullopt};
+        }
         auto [w_nn_fp16, s_w_nn] = quantize_colscale_kn(weight_nk, stream);
         return {w_nt_fp16, s_w_nt, w_nn_fp16, s_w_nn};
     } else {
@@ -1522,11 +1888,15 @@ torch::Tensor turing_bf16_gemm_prepacked_b(
     const std::string& out_dtype) {
     TORCH_CHECK(a.is_cuda() && a.scalar_type() == at::kBFloat16 && a.dim() == 2 && a.is_contiguous(),
                 "a must be 2D contiguous CUDA bfloat16");
+    const int64_t M64 = a.size(0);
+    const int64_t K64 = a.size(1);
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N, K must be within [1, 2^30]");
     const bool out_fp32 = (out_dtype == "fp32");
     TORCH_CHECK(out_fp32 || out_dtype == "bf16", "out_dtype must be 'bf16' or 'fp32'");
     c10::cuda::CUDAGuard device_guard(a.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    const int M = static_cast<int>(a.size(0));
+    const int M = static_cast<int>(M64);
     const int N = static_cast<int>(N64);
 
     if (mode == "prescaled_vec32") {
@@ -1539,6 +1909,423 @@ torch::Tensor turing_bf16_gemm_prepacked_b(
     } else {
         TORCH_CHECK(false, "mode must be 'prescaled_vec32' or 'rowcol_cublas'");
     }
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> turing_bf16_lora_linear_fwd(
+    const torch::Tensor& x,
+    const c10::optional<torch::Tensor>& w_nt_fp16_opt,
+    const c10::optional<torch::Tensor>& s_w_nt_opt,
+    const torch::Tensor& lora_a,
+    const torch::Tensor& lora_b,
+    const c10::optional<torch::Tensor>& bias_opt,
+    double scaling_d,
+    const std::string& mode,
+    bool save_for_bwd) {
+
+    TORCH_CHECK(x.is_cuda() && lora_a.is_cuda() && lora_b.is_cuda(),
+                "x, lora_a, and lora_b must be CUDA tensors");
+    TORCH_CHECK(x.device() == lora_a.device() && x.device() == lora_b.device(),
+                "x, lora_a, and lora_b must be on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.is_contiguous(),
+                "x must be 2D contiguous bfloat16 [M, K]");
+    TORCH_CHECK(lora_a.dim() == 2 && lora_a.is_contiguous() && lora_b.dim() == 2 && lora_b.is_contiguous(),
+                "lora_a [r, K] and lora_b [N, r] must be 2D contiguous");
+
+    const int64_t M64 = x.size(0);
+    const int64_t K64 = x.size(1);
+    const int64_t R64 = lora_a.size(0);
+    const int64_t N64 = lora_b.size(0);
+    TORCH_CHECK(lora_a.size(1) == K64, "lora_a inner K mismatch against x");
+    TORCH_CHECK(lora_b.size(1) == R64, "lora_b rank r mismatch against lora_a");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM &&
+                K64 >= 1 && K64 <= MAX_DIM && R64 >= 1 && R64 <= 4096,
+                "M, N, K, r out of bounds");
+
+    const bool has_base = w_nt_fp16_opt.has_value() && w_nt_fp16_opt->defined();
+    if (has_base) {
+        TORCH_CHECK(s_w_nt_opt.has_value() && s_w_nt_opt->defined(), "s_w_nt required when w_nt_fp16 is provided");
+        TORCH_CHECK(mode == "rowcol_cublas" || mode == "prescaled_vec32",
+                    "mode must be 'rowcol_cublas' or 'prescaled_vec32'");
+    }
+
+    const void* bias_ptr = nullptr;
+    LoRADtype bias_dt = LoRADtype::BF16;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        const auto& b = *bias_opt;
+        TORCH_CHECK(b.is_cuda() && b.device() == x.device() && b.is_contiguous() && b.numel() == N64,
+                    "bias must be contiguous CUDA 1D tensor of length N");
+        bias_dt = parse_lora_dtype(b.scalar_type());
+        bias_ptr = b.data_ptr();
+    }
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+
+    const int M = static_cast<int>(M64);
+    const int N = static_cast<int>(N64);
+    const int K = static_cast<int>(K64);
+    const int r = static_cast<int>(R64);
+    const int r_pad = ((r + 7) / 8) * 8;
+    const float scaling = static_cast<float>(scaling_d);
+    const float one = 1.0f;
+    const float zero = 0.0f;
+
+    // 1. Lossless 2^E row-scaling of x [M, K] — shared across Base and LoRA (and saved for backward dA!)
+    auto [x_fp16, s_x] = quantize_rowscale(x, stream);
+
+    // 2. Pack LoRA A [r, K] -> [r_pad, K] and LoRA B [N, r] -> [N, r_pad]
+    auto [a_fp16, s_a] = quantize_lora_rowscale_padded(lora_a, r_pad, K, stream);
+    auto [b_fp16, s_b] = quantize_lora_rowscale_padded(lora_b, N, r_pad, stream);
+
+    // 3. LoRA GEMM 1: u_raw_f32 [M, r_pad] = x_fp16 [M, K] @ a_fp16 [r_pad, K].T
+    auto u_raw_f32 = torch::empty({M64, static_cast<int64_t>(r_pad)}, x.options().dtype(at::kFloat));
+    TORCH_CHECK(
+        cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            r_pad, M, K,
+            &one,
+            a_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+            x_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+            &zero,
+            u_raw_f32.data_ptr<float>(), CUDA_R_32F, r_pad,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+        "cublasGemmEx failed in LoRA fwd x @ A.T");
+
+    auto u_f32 = save_for_bwd ? torch::empty({M64, R64}, x.options().dtype(at::kFloat))
+                              : torch::empty({0}, x.options().dtype(at::kFloat));
+    auto u_fp16 = torch::empty({M64, static_cast<int64_t>(r_pad)}, x.options().dtype(at::kHalf));
+    auto s_u = torch::empty({M64}, x.options().dtype(at::kFloat));
+
+    finalize_and_pack_u_rowscale_kernel<<<static_cast<unsigned int>(M), 64, 0, stream>>>(
+        u_raw_f32.data_ptr<float>(),
+        s_x.data_ptr<float>(),
+        s_a.data_ptr<float>(),
+        1.0f,
+        save_for_bwd ? u_f32.data_ptr<float>() : nullptr,
+        reinterpret_cast<half*>(u_fp16.data_ptr<at::Half>()),
+        s_u.data_ptr<float>(),
+        M, r, r_pad);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    // 4. LoRA GEMM 2: lora_f32 [M, N] = u_fp16 [M, r_pad] @ b_fp16 [N, r_pad].T
+    auto lora_f32 = torch::empty({M64, N64}, x.options().dtype(at::kFloat));
+    TORCH_CHECK(
+        cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, r_pad,
+            &one,
+            b_fp16.data_ptr<at::Half>(), CUDA_R_16F, r_pad,
+            u_fp16.data_ptr<at::Half>(), CUDA_R_16F, r_pad,
+            &zero,
+            lora_f32.data_ptr<float>(), CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+        "cublasGemmEx failed in LoRA fwd u @ B.T");
+
+    // 5. Base GEMM (if present) + fused single-pass BF16 epilogue
+    torch::Tensor c_base_f32;
+    torch::Tensor y_base_bf16;
+    const float* c_base_ptr = nullptr;
+    const uint16_t* y_base_ptr = nullptr;
+    const float* s_w_ptr = nullptr;
+
+    if (has_base) {
+        if (mode == "rowcol_cublas") {
+            c_base_f32 = torch::empty({M64, N64}, x.options().dtype(at::kFloat));
+            TORCH_CHECK(
+                cublasGemmEx(
+                    handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                    N, M, K,
+                    &one,
+                    w_nt_fp16_opt->data_ptr<at::Half>(), CUDA_R_16F, K,
+                    x_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+                    &zero,
+                    c_base_f32.data_ptr<float>(), CUDA_R_32F, N,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+                "cublasGemmEx failed in LoRA base fwd");
+            c_base_ptr = c_base_f32.data_ptr<float>();
+            s_w_ptr = s_w_nt_opt->data_ptr<float>();
+        } else {
+            int m_align = (M <= 64) ? 64 : 128;
+            auto [a_k32, s_a_k32] = quantize_matrix_k32(x, false, m_align, stream);
+            y_base_bf16 = run_prescaled_vec32_from_scaled(
+                a_k32, s_a_k32, *w_nt_fp16_opt, *s_w_nt_opt, M, N, false, stream);
+            y_base_ptr = reinterpret_cast<const uint16_t*>(y_base_bf16.data_ptr<at::BFloat16>());
+        }
+    }
+
+    auto out_bf16 = torch::empty({M64, N64}, x.options());
+    const size_t total = static_cast<size_t>(M) * N;
+    const size_t blocks = (total + 255) / 256;
+    TORCH_CHECK(blocks <= 2147483647ULL, "LoRA epilogue grid exceeds CUDA maxGridSize.x");
+
+    fused_base_lora_epilogue_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+        c_base_ptr,
+        y_base_ptr,
+        s_x.data_ptr<float>(),
+        s_w_ptr,
+        lora_f32.data_ptr<float>(),
+        s_u.data_ptr<float>(),
+        s_b.data_ptr<float>(),
+        scaling,
+        bias_ptr,
+        bias_dt,
+        reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr<at::BFloat16>()),
+        M, N);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (!save_for_bwd) {
+        auto empty_h = torch::empty({0}, x.options().dtype(at::kHalf));
+        auto empty_f = torch::empty({0}, x.options().dtype(at::kFloat));
+        return {out_bf16, empty_h, empty_f, u_f32};
+    }
+    return {out_bf16, x_fp16, s_x, u_f32};
+}
+
+std::tuple<c10::optional<torch::Tensor>, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>>
+turing_bf16_lora_linear_bwd(
+    const torch::Tensor& dy,
+    const torch::Tensor& x_fp16,
+    const torch::Tensor& s_x,
+    const torch::Tensor& u_f32,
+    const c10::optional<torch::Tensor>& w_nn_fp16_opt,
+    const c10::optional<torch::Tensor>& s_w_nn_opt,
+    const torch::Tensor& lora_a,
+    const torch::Tensor& lora_b,
+    double scaling_d,
+    const std::string& mode,
+    bool need_dx,
+    bool need_da,
+    bool need_db) {
+
+    TORCH_CHECK(dy.is_cuda() && dy.scalar_type() == at::kBFloat16 && dy.dim() == 2 && dy.is_contiguous(),
+                "dy must be 2D contiguous CUDA bfloat16 [M, N]");
+    const int64_t M64 = dy.size(0);
+    const int64_t N64 = dy.size(1);
+    const int64_t R64 = lora_a.size(0);
+    const int64_t K64 = lora_a.size(1);
+
+    c10::cuda::CUDAGuard device_guard(dy.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+
+    const int M = static_cast<int>(M64);
+    const int N = static_cast<int>(N64);
+    const int K = static_cast<int>(K64);
+    const int r = static_cast<int>(R64);
+    const int r_pad = ((r + 7) / 8) * 8;
+    const float scaling = static_cast<float>(scaling_d);
+    const float one = 1.0f;
+    const float zero = 0.0f;
+
+    if (!need_dx && !need_da && !need_db) {
+        return {c10::nullopt, c10::nullopt, c10::nullopt};
+    }
+
+    // 1. Lossless 2^E row-scaling of dY [M, N] — shared across Base dX, LoRA dB, and LoRA dU!
+    auto [dy_fp16, s_dy] = quantize_rowscale(dy, stream);
+
+    c10::optional<torch::Tensor> grad_b_opt = c10::nullopt;
+    c10::optional<torch::Tensor> grad_a_opt = c10::nullopt;
+    c10::optional<torch::Tensor> grad_x_opt = c10::nullopt;
+
+    // 2. dLoRA_B [N, r] = scaling * dY.T @ U
+    if (need_db) {
+        auto v_fp16 = torch::empty({M64, static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kHalf));
+        auto s_v_col = torch::empty({static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kFloat));
+        pack_mr_colscale_kernel<<<static_cast<unsigned int>(r_pad), 256, 0, stream>>>(
+            u_f32.data_ptr<float>(), r,
+            s_dy.data_ptr<float>(), nullptr, nullptr, scaling,
+            reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+            s_v_col.data_ptr<float>(),
+            M, r, r_pad);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto db_raw_f32 = torch::empty({N64, static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kFloat));
+        TORCH_CHECK(
+            cublasGemmEx(
+                handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                r_pad, N, M,
+                &one,
+                v_fp16.data_ptr<at::Half>(), CUDA_R_16F, r_pad,
+                dy_fp16.data_ptr<at::Half>(), CUDA_R_16F, N,
+                &zero,
+                db_raw_f32.data_ptr<float>(), CUDA_R_32F, r_pad,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+            "cublasGemmEx failed in LoRA bwd dB");
+
+        auto grad_b = torch::empty({N64, R64}, lora_b.options());
+        LoRADtype b_dt = parse_lora_dtype(lora_b.scalar_type());
+        const size_t b_tot = static_cast<size_t>(N) * r;
+        rescale_lora_grad_cast_kernel<<<static_cast<unsigned int>((b_tot + 255) / 256), 256, 0, stream>>>(
+            db_raw_f32.data_ptr<float>(), r_pad,
+            s_v_col.data_ptr<float>(), true,
+            grad_b.data_ptr(), b_dt, N, r);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        grad_b_opt = grad_b;
+    }
+
+    // 3. Intermediate dU_raw [M, r_pad] = dy_fp16 [M, N] @ b_col_fp16 [N, r_pad]
+    torch::Tensor du_raw_f32;
+    torch::Tensor s_b_col;
+    if (need_dx || need_da) {
+        auto b_col_fp16 = torch::empty({N64, static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kHalf));
+        s_b_col = torch::empty({static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kFloat));
+        LoRADtype b_dt = parse_lora_dtype(lora_b.scalar_type());
+        pack_lora_b_colscale_kernel<<<static_cast<unsigned int>(r_pad), 256, 0, stream>>>(
+            lora_b.data_ptr(), b_dt,
+            reinterpret_cast<half*>(b_col_fp16.data_ptr<at::Half>()),
+            s_b_col.data_ptr<float>(),
+            N, r, r_pad);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        du_raw_f32 = torch::empty({M64, static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kFloat));
+        TORCH_CHECK(
+            cublasGemmEx(
+                handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                r_pad, M, N,
+                &one,
+                b_col_fp16.data_ptr<at::Half>(), CUDA_R_16F, r_pad,
+                dy_fp16.data_ptr<at::Half>(), CUDA_R_16F, N,
+                &zero,
+                du_raw_f32.data_ptr<float>(), CUDA_R_32F, r_pad,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+            "cublasGemmEx failed in LoRA bwd dU");
+    }
+
+    // 4. dLoRA_A [r, K] = dU.T @ X (reusing saved x_fp16, s_x!)
+    if (need_da) {
+        auto w_fp16 = torch::empty({M64, static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kHalf));
+        auto s_w_col = torch::empty({static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kFloat));
+        pack_mr_colscale_kernel<<<static_cast<unsigned int>(r_pad), 256, 0, stream>>>(
+            du_raw_f32.data_ptr<float>(), r_pad,
+            s_dy.data_ptr<float>(), s_x.data_ptr<float>(), s_b_col.data_ptr<float>(), scaling,
+            reinterpret_cast<half*>(w_fp16.data_ptr<at::Half>()),
+            s_w_col.data_ptr<float>(),
+            M, r, r_pad);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto da_raw_f32 = torch::empty({static_cast<int64_t>(r_pad), K64}, dy.options().dtype(at::kFloat));
+        TORCH_CHECK(
+            cublasGemmEx(
+                handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                K, r_pad, M,
+                &one,
+                x_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+                w_fp16.data_ptr<at::Half>(), CUDA_R_16F, r_pad,
+                &zero,
+                da_raw_f32.data_ptr<float>(), CUDA_R_32F, K,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+            "cublasGemmEx failed in LoRA bwd dA");
+
+        auto grad_a = torch::empty({R64, K64}, lora_a.options());
+        LoRADtype a_dt = parse_lora_dtype(lora_a.scalar_type());
+        const size_t a_tot = static_cast<size_t>(r) * K;
+        rescale_lora_grad_cast_kernel<<<static_cast<unsigned int>((a_tot + 255) / 256), 256, 0, stream>>>(
+            da_raw_f32.data_ptr<float>(), K,
+            s_w_col.data_ptr<float>(), false,
+            grad_a.data_ptr(), a_dt, r, K);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        grad_a_opt = grad_a;
+    }
+
+    // 5. dX [M, K] = dY @ W_base + dU @ A (reusing dy_fp16, s_dy and fusing epilogue!)
+    if (need_dx) {
+        auto du_fp16 = torch::empty({M64, static_cast<int64_t>(r_pad)}, dy.options().dtype(at::kHalf));
+        auto s_du_row = torch::empty({M64}, dy.options().dtype(at::kFloat));
+        finalize_and_pack_u_rowscale_kernel<<<static_cast<unsigned int>(M), 64, 0, stream>>>(
+            du_raw_f32.data_ptr<float>(),
+            s_dy.data_ptr<float>(),
+            s_b_col.data_ptr<float>(),
+            scaling,
+            nullptr,
+            reinterpret_cast<half*>(du_fp16.data_ptr<at::Half>()),
+            s_du_row.data_ptr<float>(),
+            M, r, r_pad);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto a_col_fp16 = torch::empty({static_cast<int64_t>(r_pad), K64}, dy.options().dtype(at::kHalf));
+        auto s_a_col = torch::empty({K64}, dy.options().dtype(at::kFloat));
+        LoRADtype a_dt = parse_lora_dtype(lora_a.scalar_type());
+        pack_lora_a_colscale_kernel<<<static_cast<unsigned int>((K + 255) / 256), 256, 0, stream>>>(
+            lora_a.data_ptr(), a_dt,
+            reinterpret_cast<half*>(a_col_fp16.data_ptr<at::Half>()),
+            s_a_col.data_ptr<float>(),
+            r, r_pad, K);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto dx_lora_f32 = torch::empty({M64, K64}, dy.options().dtype(at::kFloat));
+        TORCH_CHECK(
+            cublasGemmEx(
+                handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                K, M, r_pad,
+                &one,
+                a_col_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+                du_fp16.data_ptr<at::Half>(), CUDA_R_16F, r_pad,
+                &zero,
+                dx_lora_f32.data_ptr<float>(), CUDA_R_32F, K,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+            "cublasGemmEx failed in LoRA bwd dX_lora");
+
+        const bool has_base = w_nn_fp16_opt.has_value() && w_nn_fp16_opt->defined();
+        torch::Tensor dx_base_f32;
+        torch::Tensor dx_base_bf16;
+        const float* dx_base_ptr = nullptr;
+        const uint16_t* dx_base_bf16_ptr = nullptr;
+        const float* s_w_nn_ptr = nullptr;
+
+        if (has_base) {
+            TORCH_CHECK(s_w_nn_opt.has_value() && s_w_nn_opt->defined(),
+                        "s_w_nn required when w_nn_fp16 is provided in backward");
+            if (mode == "rowcol_cublas") {
+                dx_base_f32 = torch::empty({M64, K64}, dy.options().dtype(at::kFloat));
+                TORCH_CHECK(
+                    cublasGemmEx(
+                        handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                        K, M, N,
+                        &one,
+                        w_nn_fp16_opt->data_ptr<at::Half>(), CUDA_R_16F, K,
+                        dy_fp16.data_ptr<at::Half>(), CUDA_R_16F, N,
+                        &zero,
+                        dx_base_f32.data_ptr<float>(), CUDA_R_32F, K,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+                    "cublasGemmEx failed in LoRA base dX");
+                dx_base_ptr = dx_base_f32.data_ptr<float>();
+                s_w_nn_ptr = s_w_nn_opt->data_ptr<float>();
+            } else {
+                int m_align = (M <= 64) ? 64 : 128;
+                auto [dy_k32, s_dy_k32] = quantize_matrix_k32(dy, false, m_align, stream);
+                dx_base_bf16 = run_prescaled_vec32_from_scaled(
+                    dy_k32, s_dy_k32, *w_nn_fp16_opt, *s_w_nn_opt, M, K, false, stream);
+                dx_base_bf16_ptr = reinterpret_cast<const uint16_t*>(dx_base_bf16.data_ptr<at::BFloat16>());
+            }
+        }
+
+        auto grad_x = torch::empty({M64, K64}, dy.options());
+        const size_t total = static_cast<size_t>(M) * K;
+        const size_t blocks = (total + 255) / 256;
+        TORCH_CHECK(blocks <= 2147483647ULL, "LoRA dX epilogue grid exceeds CUDA maxGridSize.x");
+
+        fused_base_lora_epilogue_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+            dx_base_ptr,
+            dx_base_bf16_ptr,
+            s_dy.data_ptr<float>(),
+            s_w_nn_ptr,
+            dx_lora_f32.data_ptr<float>(),
+            s_du_row.data_ptr<float>(),
+            s_a_col.data_ptr<float>(),
+            1.0f,
+            nullptr,
+            LoRADtype::BF16,
+            reinterpret_cast<__nv_bfloat16*>(grad_x.data_ptr<at::BFloat16>()),
+            M, K);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        grad_x_opt = grad_x;
+    }
+
+    return {grad_x_opt, grad_a_opt, grad_b_opt};
 }
 
 torch::Tensor turing_bf16_gemm(
@@ -1559,8 +2346,8 @@ torch::Tensor turing_bf16_gemm(
     const int64_t b_k = transpose_b ? b.size(1) : b.size(0);
     const int64_t N64 = transpose_b ? b.size(0) : b.size(1);
     TORCH_CHECK(K64 == b_k, "inner K dimension mismatch between a and b");
-    TORCH_CHECK(M64 >= 1 && M64 <= 65536 && N64 >= 1 && N64 <= 65536 && K64 >= 1 && K64 <= 65536,
-                "M, N, K must be within [1, 65536]");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N, K must be within [1, 2^30]");
 
     const bool out_fp32 = (out_dtype == "fp32");
     TORCH_CHECK(out_fp32 || out_dtype == "bf16", "out_dtype must be 'bf16' or 'fp32'");
@@ -1623,6 +2410,14 @@ torch::Tensor turing_bf16_gemm(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("turing_bf16_gemm", &turing_bf16_gemm, "SM 7.5 micro-scaled BF16 Tensor Core GEMM");
-    m.def("prepack_bf16_weight", &prepack_bf16_weight, "Prepack frozen BF16 weight into lossless FP16 + 2^E scales");
+    m.def(
+        "prepack_bf16_weight",
+        &prepack_bf16_weight,
+        py::arg("weight_nk"),
+        py::arg("mode") = "prescaled_vec32",
+        py::arg("include_bwd") = true,
+        "Prepack frozen BF16 weight into lossless FP16 + 2^E scales");
     m.def("turing_bf16_gemm_prepacked_b", &turing_bf16_gemm_prepacked_b, "SM 7.5 GEMM against prepacked BF16 weight");
+    m.def("turing_bf16_lora_linear_fwd", &turing_bf16_lora_linear_fwd, "SM 7.5 shared-scale BF16 Tensor Core LoRA forward");
+    m.def("turing_bf16_lora_linear_bwd", &turing_bf16_lora_linear_bwd, "SM 7.5 shared-scale BF16 Tensor Core LoRA backward");
 }

@@ -253,23 +253,26 @@ class TestBF16SDPANumericalParity(unittest.TestCase):
         q_ref = q0.float().detach().requires_grad_(True)
         k_ref = k0.float().detach().requires_grad_(True)
         v_ref = v0.float().detach().requires_grad_(True)
-        _fp32_sdpa_ref(q_ref, k_ref, v_ref, is_causal=True).backward(dy.float())
+        out_ref = _fp32_sdpa_ref(q_ref, k_ref, v_ref, is_causal=True)
+        out_ref.backward(dy.float())
 
-        q_act = q0.clone().detach().requires_grad_(True)
-        k_act = k0.clone().detach().requires_grad_(True)
-        v_act = v0.clone().detach().requires_grad_(True)
-        out_act = turing_bf16_sdpa(q_act, k_act, v_act, is_causal=True, mode="flash")
-        out_act.backward(dy)
+        for mode in ("flash", "cutlass_microscaled"):
+            with self.subTest(mode=mode):
+                q_act = q0.clone().detach().requires_grad_(True)
+                k_act = k0.clone().detach().requires_grad_(True)
+                v_act = v0.clone().detach().requires_grad_(True)
+                out_act = turing_bf16_sdpa(q_act, k_act, v_act, is_causal=True, mode=mode)
+                out_act.backward(dy)
 
-        for name, actual, ref in (
-            ("out", out_act, _fp32_sdpa_ref(q0, k0, v0, is_causal=True)),
-            ("dq", q_act.grad, q_ref.grad),
-            ("dk", k_act.grad, k_ref.grad),
-            ("dv", v_act.grad, v_ref.grad),
-        ):
-            m = compute_parity(actual, ref)
-            self.assertEqual(m.non_finite, 0, f"{name} non-finite={m.non_finite}")
-            self.assertLess(m.rel_frob, 1.5e-2, f"{name} rel_frob={m.rel_frob}")
+                for name, actual, ref in (
+                    ("out", out_act, out_ref),
+                    ("dq", q_act.grad, q_ref.grad),
+                    ("dk", k_act.grad, k_ref.grad),
+                    ("dv", v_act.grad, v_ref.grad),
+                ):
+                    m = compute_parity(actual, ref)
+                    self.assertEqual(m.non_finite, 0, f"{mode} {name} non-finite={m.non_finite}")
+                    self.assertLess(m.rel_frob, 1.5e-2, f"{mode} {name} rel_frob={m.rel_frob}")
 
     def test_fused_rmsnorm_fwd_and_bwd_parity(self) -> None:
         for shape in ((2, 512, 2880), (1, 1024, 4096), (3, 129, 1540)):

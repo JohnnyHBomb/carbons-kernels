@@ -8,7 +8,7 @@ Modern LLM training and inference stacks assume Ampere (`sm_80`), Ada (`sm_89`),
 
 | Kernel Module | Format / Primitive Emulated | Target Turing Pipe | Status | Measured SM 7.5 Gain (200 W TITAN RTX) |
 |---|---|---|---|---|
-| `carbons_kernels.bf16_tc` | **BF16** micro-scaled GEMM & LoRA autograd (`2^E` exact exponent shift, safe to `1e20` / `1e-20`) | `HMMA.1688.F32` + `LDSM` | **Qualified** (`190/190` parity, `0` spills) | **`5.0×–5.5×`** LoRA fwd+bwd; **`6.3×–9.0×`** cached-weight GEMM (`49–61 TFLOPS` vs `6.7–7.8` stock PyTorch BF16) |
+| `carbons_kernels.bf16_tc` | **BF16** micro-scaled GEMM & Shared-Scale Tensor Core LoRA (`2^E` exact exponent shift, `M, N, K <= 2^30`, `include_bwd=False` 2× inference VRAM cut) | `HMMA.1688.F32` + `LDSM` | **Qualified** (`190/190` + `>65k` DiT parity, `0` spills) | **`7.39×`** block LoRA `fwd+bwd` (`37.5 ms` vs `277.0 ms` stock BF16); **`6.3×–9.0×`** cached-weight GEMM (`49–61 TFLOPS`) |
 | `carbons_kernels.fp8_tc` | **Ada FP8** (`E4M3` / `E5M2`, per-tensor / per-channel / DeepSeek block-128) W8A16 & W8A8 GEMM + LoRA | `HMMA.1688.F32` (branchless SWAR `PRMT` unpack) | **Qualified** (`10/10` suites, `256/256` bit-exact, `0` spills) | **`4.8×–14.0×`** decode & **`5.6×–10.8×`** prefill (**up to `74.2 TFLOPS`**) vs PyTorch BF16 W8A16; **`4.6×–8.8×`** block-128 decode; **`5.3×`** LoRA at 2× lower VRAM |
 | `carbons_kernels.mxfp4_tc` | **Blackwell MXFP4 / NVFP4** (`E2M1` + `E8M0` / `E4M3` block scales) W4A16 & W4A8 GEMM | `HMMA.1688.F32` **and** 2×-rate exact-integer `IMMA.8816.S8.S8` (`E2M1 × 2 ∈ [-12, 12] ⊂ INT8`) | **Qualified** (`9/9` suites, `0` non-finite, `0` spills) | **`21×–40.3×`** decode vs dequant+cuBLAS (**`1.19×–1.68×` faster than raw FP16 cuBLAS**); **`5.2×`** vs BF16 prefill (`38.5 TOPS` on `imma`, `3.76×` smaller weights) |
 | `carbons_kernels.bf16_sdpa` | **BF16 Micro-Scaled Flash/Tiled SDPA** (GQA, causal, fwd+bwd) + fused BF16 RMSNorm / SwiGLU / RoPE | `HMMA.1688.F32` online softmax + `LDG.E.128` fused primitives | **Qualified** (27 kernels, `0` spills) | **`10.5×–21.6×`** SDPA fwd (`9,824 → 64 MiB` VRAM at `S=4096`), **`5.5×–8.6×`** fwd+bwd (`D=64`); **RMSNorm `8.6×` (`518 GB/s`)**, **SwiGLU `1.67×` (`568 GB/s`)** |
@@ -30,17 +30,27 @@ pip install -e .
 
 ```python
 import torch
-from carbons_kernels.bf16_tc import turing_bf16_gemm, prepack_bf16_weight, TuringBF16FrozenLinearFunction
+from carbons_kernels.bf16_tc import (
+    TuringBF16LoRALinear,
+    prepack_bf16_weight,
+    turing_bf16_gemm,
+    turing_bf16_gemm_prepacked_b,
+)
 
 x = torch.randn(2048, 2880, device="cuda", dtype=torch.bfloat16)
 w = torch.randn(4096, 2880, device="cuda", dtype=torch.bfloat16)
 
-# Dynamic micro-scaled BF16 GEMM on SM 7.5 Tensor Cores
+# Dynamic micro-scaled BF16 GEMM on SM 7.5 Tensor Cores (supports M, N, K > 65,536)
 y = turing_bf16_gemm(x, w, transpose_b=True, mode="rowcol_cublas", out_dtype="bf16")
 
-# Frozen-weight LoRA base projection (prepacked once, fwd + dX backward)
-packed = prepack_bf16_weight(w, mode="rowcol_cublas")
-y_lora = TuringBF16FrozenLinearFunction.apply(x, packed)
+# Inference-only prepacked weight (include_bwd=False cuts static weight VRAM by 2.0x)
+packed_inf = prepack_bf16_weight(w, mode="rowcol_cublas", include_bwd=False)
+y_inf = turing_bf16_gemm_prepacked_b(x, packed_inf, forward_nt=True, out_dtype="bf16")
+
+# Shared-scale Tensor Core LoRA (reuses 2^E-shifted x_fp16 & dy_fp16 across Base + LoRA)
+packed_bwd = prepack_bf16_weight(w, mode="rowcol_cublas", include_bwd=True)
+lora_proj = TuringBF16LoRALinear(packed_bwd, rank=32, alpha=64.0)
+y_lora = lora_proj(x.requires_grad_(True))
 ```
 
 ## Requirements

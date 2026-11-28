@@ -529,7 +529,7 @@ class InferenceBlockRunner:
             from carbons_kernels.bf16_tc import prepack_bf16_weight, turing_bf16_gemm_prepacked_b
 
             for k, w in weight_map.items():
-                packed = prepack_bf16_weight(w, mode="rowcol_cublas")
+                packed = prepack_bf16_weight(w, mode="rowcol_cublas", include_bwd=False)
                 self._proj_objs[k] = packed
 
                 def _make_bf16_fn(_p):
@@ -828,15 +828,17 @@ class _AutogradOpTimer(torch.autograd.Function):
         return (None, None, None, None, *full)
 
 
-LORA_RUNG_SPECS: dict[str, tuple[str, str, bool, bool]] = {
-    # rung_name: (base_linear_kind, attn_kind, fused_primitives, tc_lora_adapters)
-    "L0_stock_bf16": ("stock", "stock", False, False),
-    "L1_bf16_tc_stock_sdpa": ("bf16_tc", "stock", False, False),
-    "L2a_bf16_sdpa_cutlass": ("bf16_tc", "cutlass_microscaled", True, False),
-    "L2b_bf16_sdpa_flash": ("bf16_tc", "flash", True, False),
-    "L3_hybrid_sage_cutlass_bwd": ("bf16_tc", "hybrid_sage_cutlass", True, False),
-    "L4_fp8_w8a16_cutlass": ("fp8_w8a16", "cutlass_microscaled", True, False),
-    "L2c_cutlass_tc_lora_probe": ("bf16_tc", "cutlass_microscaled", True, True),
+LORA_RUNG_SPECS: dict[str, tuple[str, str, bool, str]] = {
+    # rung_name: (base_linear_kind, attn_kind, fused_primitives, lora_kind)
+    "L0_stock_bf16": ("stock", "stock", False, "eager"),
+    "L1_bf16_tc_stock_sdpa": ("bf16_tc", "stock", False, "eager"),
+    "L2a_bf16_sdpa_cutlass": ("bf16_tc", "cutlass_microscaled", True, "eager"),
+    "L2b_bf16_sdpa_flash": ("bf16_tc", "flash", True, "eager"),
+    "L3_hybrid_sage_cutlass_bwd": ("bf16_tc", "hybrid_sage_cutlass", True, "eager"),
+    "L4_fp8_w8a16_cutlass": ("fp8_w8a16", "cutlass_microscaled", True, "eager"),
+    "L2c_cutlass_tc_lora_probe": ("bf16_tc", "cutlass_microscaled", True, "dynamic_tc"),
+    "L2d_shared_lora": ("bf16_tc", "cutlass_microscaled", True, "shared_tc"),
+    "L4b_fp8_shared_lora": ("fp8_w8a16", "cutlass_microscaled", True, "shared_tc"),
 }
 
 
@@ -852,12 +854,12 @@ class LoRABlockRunner:
     ) -> None:
         if rung not in LORA_RUNG_SPECS:
             raise ValueError(f"Unknown LoRA rung: {rung}")
-        lin_kind, attn_kind, fused_prims, tc_lora = LORA_RUNG_SPECS[rung]
+        lin_kind, attn_kind, fused_prims, lora_kind = LORA_RUNG_SPECS[rung]
         self.rung = rung
         self.lin_kind = lin_kind
         self.attn_kind = attn_kind
         self.fused_prims = fused_prims
-        self.tc_lora = tc_lora
+        self.lora_kind = lora_kind
         self.hidden = raw.hidden
         self.mlp = raw.mlp
         self.h_q = raw.h_q
@@ -915,7 +917,8 @@ class LoRABlockRunner:
         else:  # pragma: no cover
             raise ValueError(f"Unsupported LoRA base linear kind: {lin_kind}")
 
-        if tc_lora:
+        self._fused_shared_lora_fn = None
+        if lora_kind == "dynamic_tc":
             from carbons_kernels.bf16_tc import TuringBF16LinearFunction
 
             def _lora_op(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -923,8 +926,16 @@ class LoRABlockRunner:
                 return TuringBF16LinearFunction.apply(mid, b, None, "rowcol_cublas") * self.lora_scaling
 
             self._lora_op = _lora_op
-        else:
+        elif lora_kind == "shared_tc":
+            from carbons_kernels.bf16_tc import TuringBF16FrozenLoRAFunction, turing_bf16_lora_adapter
+
+            self._lora_op = lambda x, a, b: turing_bf16_lora_adapter(x, a, b, self.lora_scaling)
+            if lin_kind == "bf16_tc":
+                self._fused_shared_lora_fn = TuringBF16FrozenLoRAFunction.apply
+        elif lora_kind == "eager":
             self._lora_op = lambda x, a, b: F.linear(F.linear(x, a), b) * self.lora_scaling
+        else:  # pragma: no cover
+            raise ValueError(f"Unsupported lora_kind: {lora_kind}")
 
         if fused_prims:
             from carbons_kernels.bf16_sdpa import turing_bf16_rmsnorm, turing_bf16_rope, turing_bf16_swiglu
@@ -987,8 +998,10 @@ class LoRABlockRunner:
             return _AutogradOpTimer.apply(recorder, fwd_b, bwd_b, fn, *tensors)
 
         def _proj(tag: str, inp: torch.Tensor) -> torch.Tensor:
-            y_base = _op("linear", "linear", self._base_fns[tag], inp)
             a, b = self.lora_params[tag]
+            if self._fused_shared_lora_fn is not None and recorder is None:
+                return self._fused_shared_lora_fn(inp, self._base_objs[tag], a, b, self.lora_scaling)
+            y_base = _op("linear", "linear", self._base_fns[tag], inp)
             y_lora = _op("lora", "lora", self._lora_op, inp, a, b)
             return _op("glue", "glue", lambda u, v: u + v, y_base, y_lora)
 
@@ -1533,6 +1546,8 @@ def run_benchmark_suite(
             "L3_hybrid_sage_cutlass_bwd",
             "L4_fp8_w8a16_cutlass",
             "L2c_cutlass_tc_lora_probe",
+            "L2d_shared_lora",
+            "L4b_fp8_shared_lora",
         ]
     )
 
@@ -1651,7 +1666,10 @@ def run_benchmark_suite(
                 rungs=[
                     "L2a_bf16_sdpa_cutlass",
                     "L3_hybrid_sage_cutlass_bwd",
+                    "L4_fp8_w8a16_cutlass",
                     "L2c_cutlass_tc_lora_probe",
+                    "L2d_shared_lora",
+                    "L4b_fp8_shared_lora",
                 ],
                 device=device,
                 warmup=max(4, warmup // 2),

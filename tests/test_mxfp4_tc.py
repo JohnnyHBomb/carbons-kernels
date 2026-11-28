@@ -276,6 +276,31 @@ class TestMXFP4GpuParity(unittest.TestCase):
                 self.assertEqual(p_imma.non_finite, 0)
                 self.assertLess(p_imma.rel_frob, 0.015)
 
+    def test_above_65536_wide_adaln_and_long_video_shapes(self) -> None:
+        # Wide adaLN: M=1, N=80640, K=1024
+        x_wide = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
+        w_wide = torch.randn(80640, 1024, device="cuda", dtype=torch.bfloat16) * (1.0 / 32.0)
+        pmx_w = pack_mxfp4(w_wide)
+        ref_w = x_wide.float() @ dequant_mxfp4_ref(pmx_w, out_dtype=torch.float32).t()
+        for mode, tol in (("hmma", 5e-3), ("imma", 0.02)):
+            out_w = turing_mxfp4_gemm(x_wide, pmx_w, mode=mode, out_dtype="bf16")
+            pm_w = compute_parity(out_w, ref_w)
+            self.assertEqual(pm_w.non_finite, 0)
+            self.assertLess(pm_w.rel_frob, tol)
+        del x_wide, w_wide, pmx_w, ref_w
+        torch.cuda.empty_cache()
+
+        # Long video sequence: M=80000, N=1024, K=1024
+        x_long = torch.randn(80000, 1024, device="cuda", dtype=torch.bfloat16)
+        w_long = torch.randn(1024, 1024, device="cuda", dtype=torch.bfloat16) * (1.0 / 32.0)
+        pmx_l = pack_mxfp4(w_long)
+        ref_l = x_long.float() @ dequant_mxfp4_ref(pmx_l, out_dtype=torch.float32).t()
+        for mode, tol in (("hmma", 5e-3), ("imma", 0.02)):
+            out_l = turing_mxfp4_gemm(x_long, pmx_l, mode=mode, out_dtype="bf16")
+            pm_l = compute_parity(out_l, ref_l)
+            self.assertEqual(pm_l.non_finite, 0)
+            self.assertLess(pm_l.rel_frob, tol)
+
 
 if __name__ == "__main__":
     unittest.main()
