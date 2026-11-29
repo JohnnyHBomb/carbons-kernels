@@ -233,33 +233,56 @@ __device__ __forceinline__ float load_scale_b_block128(
 }
 
 __device__ __forceinline__ void store_output_pair(
-    void* C, int out_dtype_code, int r, int c0, int M, int N, float v0, float v1) {
+    void* C, const void* __restrict__ res_ptr,
+    int out_dtype_code, int r, int c0, int M, int N, float v0, float v1) {
     if (r >= M) {
         return;
     }
+    const size_t base = static_cast<size_t>(r) * N + c0;
     if (out_dtype_code == OUT_FP32_CODE) {
         float* C_f32 = static_cast<float*>(C);
+        if (res_ptr != nullptr) {
+            const float* R_f32 = static_cast<const float*>(res_ptr);
+            if (c0 < N) v0 += R_f32[base];
+            if (c0 + 1 < N) v1 += R_f32[base + 1];
+        }
         if ((N & 1) == 0 && c0 + 1 < N) {
-            *reinterpret_cast<float2*>(C_f32 + static_cast<size_t>(r) * N + c0) = make_float2(v0, v1);
+            *reinterpret_cast<float2*>(C_f32 + base) = make_float2(v0, v1);
         } else {
-            if (c0 < N) C_f32[static_cast<size_t>(r) * N + c0] = v0;
-            if (c0 + 1 < N) C_f32[static_cast<size_t>(r) * N + c0 + 1] = v1;
+            if (c0 < N) C_f32[base] = v0;
+            if (c0 + 1 < N) C_f32[base + 1] = v1;
         }
     } else if (out_dtype_code == OUT_BF16_CODE) {
         __nv_bfloat16* C_bf16 = static_cast<__nv_bfloat16*>(C);
+        if (res_ptr != nullptr) {
+            const uint16_t* R_bf16 = static_cast<const uint16_t*>(res_ptr);
+            if (c0 < N) {
+                __nv_bfloat16 b0 = __float2bfloat16_rn(v0);
+                v0 = bf16_bits_to_f32(*reinterpret_cast<uint16_t*>(&b0)) + bf16_bits_to_f32(R_bf16[base]);
+            }
+            if (c0 + 1 < N) {
+                __nv_bfloat16 b1 = __float2bfloat16_rn(v1);
+                v1 = bf16_bits_to_f32(*reinterpret_cast<uint16_t*>(&b1)) + bf16_bits_to_f32(R_bf16[base + 1]);
+            }
+        }
         if ((N & 1) == 0 && c0 + 1 < N) {
-            *reinterpret_cast<__nv_bfloat162*>(C_bf16 + static_cast<size_t>(r) * N + c0) = __floats2bfloat162_rn(v0, v1);
+            *reinterpret_cast<__nv_bfloat162*>(C_bf16 + base) = __floats2bfloat162_rn(v0, v1);
         } else {
-            if (c0 < N) C_bf16[static_cast<size_t>(r) * N + c0] = __float2bfloat16_rn(v0);
-            if (c0 + 1 < N) C_bf16[static_cast<size_t>(r) * N + c0 + 1] = __float2bfloat16_rn(v1);
+            if (c0 < N) C_bf16[base] = __float2bfloat16_rn(v0);
+            if (c0 + 1 < N) C_bf16[base + 1] = __float2bfloat16_rn(v1);
         }
     } else {
         half* C_fp16 = static_cast<half*>(C);
+        if (res_ptr != nullptr) {
+            const half* R_fp16 = static_cast<const half*>(res_ptr);
+            if (c0 < N) v0 = __half2float(__float2half_rn(v0)) + __half2float(R_fp16[base]);
+            if (c0 + 1 < N) v1 = __half2float(__float2half_rn(v1)) + __half2float(R_fp16[base + 1]);
+        }
         if ((N & 1) == 0 && c0 + 1 < N) {
-            *reinterpret_cast<__half2*>(C_fp16 + static_cast<size_t>(r) * N + c0) = __floats2half2_rn(v0, v1);
+            *reinterpret_cast<__half2*>(C_fp16 + base) = __floats2half2_rn(v0, v1);
         } else {
-            if (c0 < N) C_fp16[static_cast<size_t>(r) * N + c0] = __float2half_rn(v0);
-            if (c0 + 1 < N) C_fp16[static_cast<size_t>(r) * N + c0 + 1] = __float2half_rn(v1);
+            if (c0 < N) C_fp16[base] = __float2half_rn(v0);
+            if (c0 + 1 < N) C_fp16[base + 1] = __float2half_rn(v1);
         }
     }
 }
@@ -284,7 +307,8 @@ __global__ __launch_bounds__(THREADS, MIN_BLOCKS) void sm75_fp8_tc_kernel(
     bool is_b_e5m2,
     bool aligned_a,
     bool aligned_b,
-    int out_dtype_code) {
+    int out_dtype_code,
+    const void* __restrict__ res_ptr = nullptr) {
 
     constexpr int WARPS_M = BM / WM;
     constexpr int WARPS_N = BN / WN;
@@ -654,8 +678,8 @@ __global__ __launch_bounds__(THREADS, MIN_BLOCKS) void sm75_fp8_tc_kernel(
             #pragma unroll
             for (int ni = 0; ni < N_SUB16 * 2; ++ni) {
                 int out_c0 = cta_n + warp_n + ni * 8 + tid_in_grp * 2;
-                store_output_pair(ws, OUT_FP32_CODE, out_r0, out_c0, M, N, acc[mi][ni][0], acc[mi][ni][1]);
-                store_output_pair(ws, OUT_FP32_CODE, out_r1, out_c0, M, N, acc[mi][ni][2], acc[mi][ni][3]);
+                store_output_pair(ws, nullptr, OUT_FP32_CODE, out_r0, out_c0, M, N, acc[mi][ni][0], acc[mi][ni][1]);
+                store_output_pair(ws, nullptr, OUT_FP32_CODE, out_r1, out_c0, M, N, acc[mi][ni][2], acc[mi][ni][3]);
             }
         }
         return;
@@ -688,8 +712,8 @@ __global__ __launch_bounds__(THREADS, MIN_BLOCKS) void sm75_fp8_tc_kernel(
             float v2 = fmaf(acc[mi][ni][2], sa1 * sb0, b0);
             float v3 = fmaf(acc[mi][ni][3], sa1 * sb1, b1);
 
-            store_output_pair(C_or_workspace, out_dtype_code, out_r0, out_c0, M, N, v0, v1);
-            store_output_pair(C_or_workspace, out_dtype_code, out_r1, out_c0, M, N, v2, v3);
+            store_output_pair(C_or_workspace, res_ptr, out_dtype_code, out_r0, out_c0, M, N, v0, v1);
+            store_output_pair(C_or_workspace, res_ptr, out_dtype_code, out_r1, out_c0, M, N, v2, v3);
         }
     }
 }
@@ -703,7 +727,8 @@ __global__ __launch_bounds__(256) void reduce_splitk_epilogue_kernel(
     int M, int N, int split_k,
     float alpha_a, float alpha_b,
     bool apply_outer_scale,
-    int out_dtype_code) {
+    int out_dtype_code,
+    const void* __restrict__ res_ptr = nullptr) {
 
     const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
     const size_t total = static_cast<size_t>(M) * N;
@@ -725,10 +750,20 @@ __global__ __launch_bounds__(256) void reduce_splitk_epilogue_kernel(
         sum += __ldg(bias_f32 + c);
     }
     if (out_dtype_code == OUT_FP32_CODE) {
+        if (res_ptr != nullptr) sum += static_cast<const float*>(res_ptr)[idx];
         static_cast<float*>(out_c)[idx] = sum;
     } else if (out_dtype_code == OUT_BF16_CODE) {
+        if (res_ptr != nullptr) {
+            __nv_bfloat16 b = __float2bfloat16_rn(sum);
+            sum = bf16_bits_to_f32(*reinterpret_cast<uint16_t*>(&b)) +
+                  bf16_bits_to_f32(static_cast<const uint16_t*>(res_ptr)[idx]);
+        }
         static_cast<__nv_bfloat16*>(out_c)[idx] = __float2bfloat16_rn(sum);
     } else {
+        if (res_ptr != nullptr) {
+            sum = __half2float(__float2half_rn(sum)) +
+                  __half2float(static_cast<const half*>(res_ptr)[idx]);
+        }
         static_cast<half*>(out_c)[idx] = __float2half_rn(sum);
     }
 }
@@ -760,31 +795,33 @@ __global__ __launch_bounds__(256) void unpack_fp8_to_fp16_kernel(
     }
 }
 
-// Exact 2^E per-row BF16 -> FP16 micro-scaling for W8A16-BF16 cuBLAS mode
+// Exact 2^E per-row BF16 -> FP16 micro-scaling for W8A16-BF16 fused_rowscale and cuBLAS modes
 __global__ __launch_bounds__(256) void quantize_bf16_rowscale_kernel(
     const uint16_t* __restrict__ in_bf16,
     half* __restrict__ out_fp16,
     float* __restrict__ row_scales,
-    int rows, int cols, bool aligned8) {
+    int64_t rows, int64_t cols, bool aligned8,
+    const float* __restrict__ extra_row_scale = nullptr,
+    float extra_alpha = 1.0f) {
 
     __shared__ uint16_t warp_max[8];
     __shared__ float s_inv;
-    const int row = blockIdx.x;
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
     if (row >= rows) {
         return;
     }
     const int tid = threadIdx.x;
-    const uint16_t* r_in = in_bf16 + static_cast<size_t>(row) * cols;
-    half* r_out = out_fp16 + static_cast<size_t>(row) * cols;
+    const uint16_t* r_in = in_bf16 + row * cols;
+    half* r_out = out_fp16 + row * cols;
 
     uint16_t m = 0;
     if (aligned8) {
-        for (int c = tid * 8; c < cols; c += 256 * 8) {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
             Bf16Vec8 v = *reinterpret_cast<const Bf16Vec8*>(r_in + c);
             m = max(m, vec8_max_abs(v));
         }
     } else {
-        for (int c = tid; c < cols; c += 256) {
+        for (int64_t c = tid; c < cols; c += 256) {
             m = max(m, static_cast<uint16_t>(r_in[c] & 0x7FFFu));
         }
     }
@@ -803,18 +840,20 @@ __global__ __launch_bounds__(256) void quantize_bf16_rowscale_kernel(
             gm = max(gm, warp_max[w]);
         }
         int shift = compute_vec_shift(gm);
-        row_scales[row] = (gm == 0) ? 0.0f : exp2_clamped(shift);
+        float base_s = (gm == 0) ? 0.0f : exp2_clamped(shift);
+        float ext_s = (extra_row_scale != nullptr) ? __ldg(extra_row_scale + row) : extra_alpha;
+        row_scales[row] = base_s * ext_s;
         s_inv = exp2_clamped(-shift);
     }
     __syncthreads();
     float inv_s = s_inv;
     if (aligned8) {
-        for (int c = tid * 8; c < cols; c += 256 * 8) {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
             Bf16Vec8 v = *reinterpret_cast<const Bf16Vec8*>(r_in + c);
             *reinterpret_cast<uint4*>(r_out + c) = convert_bf16_vec8_scaled(v, inv_s);
         }
     } else {
-        for (int c = tid; c < cols; c += 256) {
+        for (int64_t c = tid; c < cols; c += 256) {
             r_out[c] = __float2half_rn(bf16_bits_to_f32(r_in[c]) * inv_s);
         }
     }
@@ -898,6 +937,36 @@ __global__ __launch_bounds__(256) void unpack_fp8_block128_rowscale_kernel(
     }
 }
 
+__device__ __forceinline__ uint16_t fp8_f32_to_bf16_bits(float v) {
+    __nv_bfloat16 b = __float2bfloat16_rn(v);
+    return *reinterpret_cast<uint16_t*>(&b);
+}
+
+__device__ __forceinline__ float fp8_round_f32_via_bf16(float v) {
+    return bf16_bits_to_f32(fp8_f32_to_bf16_bits(v));
+}
+
+__device__ __forceinline__ Bf16Vec8 fp8_pack_f32x8_to_bf16(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7) {
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(v0, v1);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(v2, v3);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(v4, v5);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(v6, v7);
+    uint4 raw;
+    raw.x = *reinterpret_cast<uint32_t*>(&b0);
+    raw.y = *reinterpret_cast<uint32_t*>(&b1);
+    raw.z = *reinterpret_cast<uint32_t*>(&b2);
+    raw.w = *reinterpret_cast<uint32_t*>(&b3);
+    Bf16Vec8 out;
+    *reinterpret_cast<uint4*>(&out) = raw;
+    return out;
+}
+
+__device__ __forceinline__ float fp8_silu_f32(float x) {
+    return x / (1.0f + __expf(-x));
+}
+
 __global__ __launch_bounds__(256) void epilogue_scale_bias_cast_kernel(
     const float* __restrict__ in_f32,
     const float* __restrict__ row_s1,
@@ -907,29 +976,282 @@ __global__ __launch_bounds__(256) void epilogue_scale_bias_cast_kernel(
     void* __restrict__ out_c,
     int M, int N,
     float scalar_prod,
-    int out_dtype_code) {
+    int out_dtype_code,
+    const void* __restrict__ res_ptr = nullptr) {
 
-    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    const size_t total = static_cast<size_t>(M) * N;
-    if (idx >= total) {
-        return;
+    const size_t n_sz = static_cast<size_t>(N);
+    if ((N & 1) == 0) {
+        const size_t pair_idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+        const size_t total_pairs = (static_cast<size_t>(M) * n_sz) >> 1;
+        if (pair_idx >= total_pairs) return;
+        const size_t idx0 = pair_idx << 1;
+        const size_t r = idx0 / n_sz;
+        const size_t c0 = idx0 % n_sz;
+        float rs = scalar_prod;
+        if (row_s1 != nullptr) rs *= __ldg(row_s1 + r);
+        if (row_s2 != nullptr) rs *= __ldg(row_s2 + r);
+        const float cs0 = (col_s != nullptr) ? __ldg(col_s + c0) : 1.0f;
+        const float cs1 = (col_s != nullptr) ? __ldg(col_s + c0 + 1) : 1.0f;
+        const float2 raw2 = *reinterpret_cast<const float2*>(in_f32 + idx0);
+        float v0 = raw2.x * (rs * cs0);
+        float v1 = raw2.y * (rs * cs1);
+        if (bias_f32 != nullptr) {
+            v0 += __ldg(bias_f32 + c0);
+            v1 += __ldg(bias_f32 + c0 + 1);
+        }
+        if (out_dtype_code == OUT_FP32_CODE) {
+            if (res_ptr != nullptr) {
+                const float* rf = static_cast<const float*>(res_ptr);
+                v0 += rf[idx0];
+                v1 += rf[idx0 + 1];
+            }
+            *reinterpret_cast<float2*>(static_cast<float*>(out_c) + idx0) = make_float2(v0, v1);
+        } else if (out_dtype_code == OUT_BF16_CODE) {
+            if (res_ptr == nullptr) {
+                *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out_c) + idx0) =
+                    __floats2bfloat162_rn(v0, v1);
+            } else {
+                const uint16_t* rb = static_cast<const uint16_t*>(res_ptr);
+                float o0 = fp8_round_f32_via_bf16(v0) + bf16_bits_to_f32(rb[idx0]);
+                float o1 = fp8_round_f32_via_bf16(v1) + bf16_bits_to_f32(rb[idx0 + 1]);
+                *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out_c) + idx0) =
+                    __floats2bfloat162_rn(o0, o1);
+            }
+        } else {
+            if (res_ptr == nullptr) {
+                *reinterpret_cast<__half2*>(static_cast<half*>(out_c) + idx0) = __floats2half2_rn(v0, v1);
+            } else {
+                const half* rh = static_cast<const half*>(res_ptr);
+                float o0 = __half2float(__float2half_rn(v0)) + __half2float(rh[idx0]);
+                float o1 = __half2float(__float2half_rn(v1)) + __half2float(rh[idx0 + 1]);
+                *reinterpret_cast<__half2*>(static_cast<half*>(out_c) + idx0) = __floats2half2_rn(o0, o1);
+            }
+        }
+    } else {
+        const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+        const size_t total = static_cast<size_t>(M) * n_sz;
+        if (idx >= total) {
+            return;
+        }
+        const size_t r = idx / n_sz;
+        const size_t c = idx % n_sz;
+        float s = scalar_prod;
+        if (row_s1 != nullptr) s *= __ldg(row_s1 + r);
+        if (row_s2 != nullptr) s *= __ldg(row_s2 + r);
+        if (col_s != nullptr) s *= __ldg(col_s + c);
+        float v = in_f32[idx] * s;
+        if (bias_f32 != nullptr) {
+            v += __ldg(bias_f32 + c);
+        }
+        if (out_dtype_code == OUT_FP32_CODE) {
+            if (res_ptr != nullptr) v += static_cast<const float*>(res_ptr)[idx];
+            static_cast<float*>(out_c)[idx] = v;
+        } else if (out_dtype_code == OUT_BF16_CODE) {
+            if (res_ptr != nullptr) {
+                v = fp8_round_f32_via_bf16(v) + bf16_bits_to_f32(static_cast<const uint16_t*>(res_ptr)[idx]);
+            }
+            static_cast<__nv_bfloat16*>(out_c)[idx] = __float2bfloat16_rn(v);
+        } else {
+            if (res_ptr != nullptr) {
+                v = __half2float(__float2half_rn(v)) + __half2float(static_cast<const half*>(res_ptr)[idx]);
+            }
+            static_cast<half*>(out_c)[idx] = __float2half_rn(v);
+        }
     }
-    const int r = static_cast<int>(idx / N);
-    const int c = static_cast<int>(idx % N);
+}
+
+__global__ __launch_bounds__(256) void epilogue_split3_scale_bias_bf16_kernel(
+    const float* __restrict__ in_f32,
+    const float* __restrict__ row_s,
+    const float* __restrict__ col_s,
+    const float* __restrict__ bias_f32,
+    __nv_bfloat16* __restrict__ out0,
+    __nv_bfloat16* __restrict__ out1,
+    __nv_bfloat16* __restrict__ out2,
+    int64_t M,
+    int64_t N0,
+    int64_t N1,
+    int64_t N2,
+    float scalar_prod) {
+
+    const int64_t N_tot = N0 + N1 + N2;
+    const size_t n_sz = static_cast<size_t>(N_tot);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * n_sz;
+    if (idx >= total) return;
+
+    const size_t r = idx / n_sz;
+    const size_t c = idx % n_sz;
     float s = scalar_prod;
-    if (row_s1 != nullptr) s *= __ldg(row_s1 + r);
-    if (row_s2 != nullptr) s *= __ldg(row_s2 + r);
+    if (row_s != nullptr) s *= __ldg(row_s + r);
     if (col_s != nullptr) s *= __ldg(col_s + c);
     float v = in_f32[idx] * s;
-    if (bias_f32 != nullptr) {
-        v += __ldg(bias_f32 + c);
-    }
-    if (out_dtype_code == OUT_FP32_CODE) {
-        static_cast<float*>(out_c)[idx] = v;
-    } else if (out_dtype_code == OUT_BF16_CODE) {
-        static_cast<__nv_bfloat16*>(out_c)[idx] = __float2bfloat16_rn(v);
+    if (bias_f32 != nullptr) v += __ldg(bias_f32 + c);
+
+    const __nv_bfloat16 out_b = __float2bfloat16_rn(v);
+    const int64_t ci = static_cast<int64_t>(c);
+    if (ci < N0) {
+        out0[r * static_cast<size_t>(N0) + c] = out_b;
+    } else if (ci < N0 + N1) {
+        out1[r * static_cast<size_t>(N1) + static_cast<size_t>(ci - N0)] = out_b;
     } else {
-        static_cast<half*>(out_c)[idx] = __float2half_rn(v);
+        out2[r * static_cast<size_t>(N2) + static_cast<size_t>(ci - N0 - N1)] = out_b;
+    }
+}
+
+template <int THREADS, int PASSES>
+__global__ __launch_bounds__(THREADS) void fp8_rescale_swiglu_rowscale_pack_reg_kernel(
+    const float* __restrict__ in_gu_f32,
+    const float* __restrict__ row_s,
+    const float* __restrict__ col_s_gu,
+    const float* __restrict__ bias_f32,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_scales,
+    int64_t rows,
+    int64_t mlp,
+    float scalar_prod) {
+
+    constexpr int NUM_WARPS = THREADS / 32;
+    __shared__ uint16_t warp_max[NUM_WARPS];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const float rs = scalar_prod * ((row_s != nullptr) ? __ldg(row_s + row) : 1.0f);
+    const float* r_gate = in_gu_f32 + row * (2 * mlp);
+    const float* r_up = r_gate + mlp;
+    half* r_out = out_fp16 + row * mlp;
+
+    Bf16Vec8 act_regs[PASSES];
+    uint16_t m = 0u;
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int64_t c = static_cast<int64_t>(p * THREADS + tid) * 8;
+        if (c < mlp) {
+            const float4 g0 = *reinterpret_cast<const float4*>(r_gate + c);
+            const float4 g1 = *reinterpret_cast<const float4*>(r_gate + c + 4);
+            const float4 u0 = *reinterpret_cast<const float4*>(r_up + c);
+            const float4 u1 = *reinterpret_cast<const float4*>(r_up + c + 4);
+
+            float gf[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+            float uf[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+
+            if (col_s_gu != nullptr) {
+                const float4 sg0 = __ldg(reinterpret_cast<const float4*>(col_s_gu + c));
+                const float4 sg1 = __ldg(reinterpret_cast<const float4*>(col_s_gu + c + 4));
+                const float4 su0 = __ldg(reinterpret_cast<const float4*>(col_s_gu + mlp + c));
+                const float4 su1 = __ldg(reinterpret_cast<const float4*>(col_s_gu + mlp + c + 4));
+                gf[0] *= (rs * sg0.x); gf[1] *= (rs * sg0.y); gf[2] *= (rs * sg0.z); gf[3] *= (rs * sg0.w);
+                gf[4] *= (rs * sg1.x); gf[5] *= (rs * sg1.y); gf[6] *= (rs * sg1.z); gf[7] *= (rs * sg1.w);
+                uf[0] *= (rs * su0.x); uf[1] *= (rs * su0.y); uf[2] *= (rs * su0.z); uf[3] *= (rs * su0.w);
+                uf[4] *= (rs * su1.x); uf[5] *= (rs * su1.y); uf[6] *= (rs * su1.z); uf[7] *= (rs * su1.w);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    gf[i] *= rs;
+                    uf[i] *= rs;
+                }
+            }
+            if (bias_f32 != nullptr) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    gf[i] += __ldg(bias_f32 + c + i);
+                    uf[i] += __ldg(bias_f32 + mlp + c + i);
+                }
+            }
+            Bf16Vec8 yv = fp8_pack_f32x8_to_bf16(
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[0])) * fp8_round_f32_via_bf16(uf[0]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[1])) * fp8_round_f32_via_bf16(uf[1]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[2])) * fp8_round_f32_via_bf16(uf[2]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[3])) * fp8_round_f32_via_bf16(uf[3]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[4])) * fp8_round_f32_via_bf16(uf[4]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[5])) * fp8_round_f32_via_bf16(uf[5]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[6])) * fp8_round_f32_via_bf16(uf[6]),
+                fp8_silu_f32(fp8_round_f32_via_bf16(gf[7])) * fp8_round_f32_via_bf16(uf[7]));
+            act_regs[p] = yv;
+            m = max(m, vec8_max_abs(yv));
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        out_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int64_t c = static_cast<int64_t>(p * THREADS + tid) * 8;
+        if (c < mlp) {
+            *reinterpret_cast<uint4*>(r_out + c) = convert_bf16_vec8_scaled(act_regs[p], inv_s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void fp8_rescale_swiglu_rowscale_pack_stream_kernel(
+    const float* __restrict__ in_gu_f32,
+    const float* __restrict__ row_s,
+    const float* __restrict__ col_s_gu,
+    const float* __restrict__ bias_f32,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_scales,
+    int64_t rows,
+    int64_t mlp,
+    float scalar_prod) {
+
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const float rs = scalar_prod * ((row_s != nullptr) ? __ldg(row_s + row) : 1.0f);
+    const float* r_gate = in_gu_f32 + row * (2 * mlp);
+    const float* r_up = r_gate + mlp;
+    half* r_out = out_fp16 + row * mlp;
+
+    uint16_t m = 0u;
+    for (int64_t c = tid; c < mlp; c += 256) {
+        float sg = (col_s_gu != nullptr) ? __ldg(col_s_gu + c) : 1.0f;
+        float su = (col_s_gu != nullptr) ? __ldg(col_s_gu + mlp + c) : 1.0f;
+        float gv = r_gate[c] * (rs * sg) + ((bias_f32 != nullptr) ? __ldg(bias_f32 + c) : 0.0f);
+        float uv = r_up[c] * (rs * su) + ((bias_f32 != nullptr) ? __ldg(bias_f32 + mlp + c) : 0.0f);
+        uint16_t y = fp8_f32_to_bf16_bits(fp8_silu_f32(fp8_round_f32_via_bf16(gv)) * fp8_round_f32_via_bf16(uv));
+        m = max(m, static_cast<uint16_t>(y & 0x7FFFu));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        out_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    for (int64_t c = tid; c < mlp; c += 256) {
+        float sg = (col_s_gu != nullptr) ? __ldg(col_s_gu + c) : 1.0f;
+        float su = (col_s_gu != nullptr) ? __ldg(col_s_gu + mlp + c) : 1.0f;
+        float gv = r_gate[c] * (rs * sg) + ((bias_f32 != nullptr) ? __ldg(bias_f32 + c) : 0.0f);
+        float uv = r_up[c] * (rs * su) + ((bias_f32 != nullptr) ? __ldg(bias_f32 + mlp + c) : 0.0f);
+        uint16_t y = fp8_f32_to_bf16_bits(fp8_silu_f32(fp8_round_f32_via_bf16(gv)) * fp8_round_f32_via_bf16(uv));
+        r_out[c] = __float2half_rn(bf16_bits_to_f32(y) * inv_s);
     }
 }
 
@@ -947,7 +1269,8 @@ void launch_fp8_tc_config(
     bool aligned_a, bool aligned_b,
     int out_dtype_code,
     const torch::TensorOptions& f32_opts,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const void* res_ptr = nullptr) {
 
     constexpr size_t smem_bytes =
         sizeof(half) * (2 * BM * BK + 2 * BN * BK) +
@@ -988,7 +1311,7 @@ void launch_fp8_tc_config(
             A_raw, B_u8, scale_a, scale_b, bias_f32, C_out,
             M, N, K, grid_m, grid_n, kt_per_split,
             alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code);
+            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, res_ptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
         auto ws = torch::empty(
@@ -998,14 +1321,14 @@ void launch_fp8_tc_config(
             A_raw, B_u8, scale_a, scale_b, bias_f32, ws.data_ptr<float>(),
             M, N, K, grid_m, grid_n, kt_per_split,
             alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code);
+            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
 
         size_t total = static_cast<size_t>(M) * N;
         unsigned int rblocks = static_cast<unsigned int>((total + 255) / 256);
         reduce_splitk_epilogue_kernel<<<rblocks, 256, 0, stream>>>(
             ws.data_ptr<float>(), scale_a, scale_b, bias_f32, C_out,
-            M, N, split_k, alpha_a, alpha_b, !BLOCK128_SCALE, out_dtype_code);
+            M, N, split_k, alpha_a, alpha_b, !BLOCK128_SCALE, out_dtype_code, res_ptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
@@ -1022,30 +1345,31 @@ void dispatch_tile_shape(
     bool aligned_a, bool aligned_b,
     int out_dtype_code,
     const torch::TensorOptions& f32_opts,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const void* res_ptr = nullptr) {
 
     if (M <= 16) {
         launch_fp8_tc_config<16, 64, 16, 16, 128, 4, A_MODE, TRANSPOSE_B, BLOCK128_SCALE>(
             A_raw, B_u8, scale_a, scale_b, bias_f32, C_out,
             M, N, K, alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
     } else if (M <= 64) {
         launch_fp8_tc_config<64, 64, 32, 32, 128, 2, A_MODE, TRANSPOSE_B, BLOCK128_SCALE>(
             A_raw, B_u8, scale_a, scale_b, bias_f32, C_out,
             M, N, K, alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
     } else if (static_cast<int64_t>(M) * N < 1024LL * 1024LL) {
         constexpr int MED_MIN_BLOCKS = (!BLOCK128_SCALE && A_MODE != A_BF16) ? 2 : 1;
         launch_fp8_tc_config<128, 64, 32, 32, 256, MED_MIN_BLOCKS, A_MODE, TRANSPOSE_B, BLOCK128_SCALE>(
             A_raw, B_u8, scale_a, scale_b, bias_f32, C_out,
             M, N, K, alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
     } else {
         constexpr int LARGE_MIN_BLOCKS = (!BLOCK128_SCALE && TRANSPOSE_B && A_MODE != A_BF16) ? 2 : 1;
         launch_fp8_tc_config<128, 128, 32, 64, 256, LARGE_MIN_BLOCKS, A_MODE, TRANSPOSE_B, BLOCK128_SCALE>(
             A_raw, B_u8, scale_a, scale_b, bias_f32, C_out,
             M, N, K, alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+            is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
     }
 }
 
@@ -1062,41 +1386,42 @@ void dispatch_fp8_tc(
     bool aligned_a, bool aligned_b,
     int out_dtype_code,
     const torch::TensorOptions& f32_opts,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    const void* res_ptr = nullptr) {
 
     if (transpose_b) {
         if (a_mode == A_FP8) {
             dispatch_tile_shape<A_FP8, true, BLOCK128_SCALE>(
                 A_raw, B_u8, scale_a, scale_b, bias_f32, C_out, M, N, K,
                 alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
         } else if (a_mode == A_FP16) {
             dispatch_tile_shape<A_FP16, true, BLOCK128_SCALE>(
                 A_raw, B_u8, scale_a, scale_b, bias_f32, C_out, M, N, K,
                 alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
         } else {
             dispatch_tile_shape<A_BF16, true, BLOCK128_SCALE>(
                 A_raw, B_u8, scale_a, scale_b, bias_f32, C_out, M, N, K,
                 alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
         }
     } else {
         if (a_mode == A_FP8) {
             dispatch_tile_shape<A_FP8, false, BLOCK128_SCALE>(
                 A_raw, B_u8, scale_a, scale_b, bias_f32, C_out, M, N, K,
                 alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
         } else if (a_mode == A_FP16) {
             dispatch_tile_shape<A_FP16, false, BLOCK128_SCALE>(
                 A_raw, B_u8, scale_a, scale_b, bias_f32, C_out, M, N, K,
                 alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
         } else {
             dispatch_tile_shape<A_BF16, false, BLOCK128_SCALE>(
                 A_raw, B_u8, scale_a, scale_b, bias_f32, C_out, M, N, K,
                 alpha_a, alpha_b, a_scale_mode, b_is_2d_128,
-                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream);
+                is_a_e5m2, is_b_e5m2, aligned_a, aligned_b, out_dtype_code, f32_opts, stream, res_ptr);
         }
     }
 }
@@ -1156,6 +1481,7 @@ torch::Tensor run_cublas_fp8_outer(
     float alpha_a,
     float alpha_b,
     const float* bias_ptr,
+    const void* res_ptr,
     bool transpose_b,
     int out_dtype_code,
     at::ScalarType out_st,
@@ -1195,7 +1521,8 @@ torch::Tensor run_cublas_fp8_outer(
         (scale_a_ptr == nullptr) &&
         (scale_b_ptr == nullptr) &&
         (row_exp_a_ptr == nullptr) &&
-        (bias_ptr == nullptr);
+        (bias_ptr == nullptr) &&
+        (res_ptr == nullptr);
 
     auto c_f32 = torch::empty({M, N}, a.options().dtype(at::kFloat));
     cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
@@ -1234,12 +1561,13 @@ torch::Tensor run_cublas_fp8_outer(
         return c_f32;
     }
 
-    size_t total = static_cast<size_t>(M) * N;
-    unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
+    size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+    size_t work = ((N & 1) == 0) ? (total >> 1) : total;
+    unsigned int blocks = static_cast<unsigned int>((work + 255) / 256);
     if (out_dtype_code == OUT_FP32_CODE) {
         epilogue_scale_bias_cast_kernel<<<blocks, 256, 0, stream>>>(
             c_f32.data_ptr<float>(), scale_a_ptr, row_exp_a_ptr, scale_b_ptr, bias_ptr,
-            c_f32.data_ptr<float>(), M, N, scalar_prod, OUT_FP32_CODE);
+            c_f32.data_ptr<float>(), M, N, scalar_prod, OUT_FP32_CODE, res_ptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return c_f32;
     }
@@ -1247,7 +1575,7 @@ torch::Tensor run_cublas_fp8_outer(
     auto out_c = torch::empty({M, N}, a.options().dtype(out_st));
     epilogue_scale_bias_cast_kernel<<<blocks, 256, 0, stream>>>(
         c_f32.data_ptr<float>(), scale_a_ptr, row_exp_a_ptr, scale_b_ptr, bias_ptr,
-        out_c.data_ptr(), M, N, scalar_prod, out_dtype_code);
+        out_c.data_ptr(), M, N, scalar_prod, out_dtype_code, res_ptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out_c;
 }
@@ -1273,7 +1601,8 @@ torch::Tensor turing_fp8_gemm_ext(
     const c10::optional<torch::Tensor>& bias_opt,
     bool transpose_b,
     const std::string& mode,
-    const std::string& out_dtype) {
+    const std::string& out_dtype,
+    const c10::optional<torch::Tensor>& res_opt) {
 
     TORCH_CHECK(a.is_cuda() && b.is_cuda(), "a and b must be CUDA tensors");
     TORCH_CHECK(a.device() == b.device(), "a and b must be on the same CUDA device");
@@ -1305,7 +1634,8 @@ torch::Tensor turing_fp8_gemm_ext(
 
     at::ScalarType out_st = at::kBFloat16;
     const int out_dtype_code = parse_out_dtype(out_dtype, out_st);
-    TORCH_CHECK(mode == "fused" || mode == "cublas", "ext mode must be 'fused' or 'cublas'");
+    TORCH_CHECK(mode == "fused" || mode == "fused_rowscale" || mode == "cublas",
+                "ext mode must be 'fused', 'fused_rowscale', or 'cublas'");
 
     c10::cuda::CUDAGuard device_guard(a.device());
     cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
@@ -1334,6 +1664,14 @@ torch::Tensor turing_fp8_gemm_ext(
         bias_ptr = bias_opt->data_ptr<float>();
     }
 
+    const void* res_ptr = nullptr;
+    if (res_opt.has_value() && res_opt->defined()) {
+        TORCH_CHECK(res_opt->is_cuda() && res_opt->device() == a.device() && res_opt->is_contiguous() &&
+                    res_opt->scalar_type() == out_st && res_opt->numel() == M64 * N64,
+                    "res_opt must be contiguous CUDA tensor matching output shape and dtype");
+        res_ptr = res_opt->data_ptr();
+    }
+
     const int M = static_cast<int>(M64);
     const int N = static_cast<int>(N64);
     const int K = static_cast<int>(K64);
@@ -1344,22 +1682,54 @@ torch::Tensor turing_fp8_gemm_ext(
     if (mode == "cublas") {
         return run_cublas_fp8_outer(
             a, b, a_mode, is_a_e5m2, is_b_e5m2,
-            scale_a_ptr, scale_b_ptr, alpha_a, alpha_b, bias_ptr,
+            scale_a_ptr, scale_b_ptr, alpha_a, alpha_b, bias_ptr, res_ptr,
             transpose_b, out_dtype_code, out_st, stream);
     }
 
     auto out_c = torch::empty({M64, N64}, a.options().dtype(out_st));
-    const void* a_ptr = a.data_ptr();
     const uint8_t* b_ptr = static_cast<const uint8_t*>(b.data_ptr());
+    const int b_inner = transpose_b ? K : N;
+    const bool aligned_b = ((reinterpret_cast<uintptr_t>(b_ptr) % 16) == 0) && ((b_inner % 16) == 0);
 
+    if (mode == "fused_rowscale" && a_mode == A_BF16) {
+        auto a_fp16 = torch::empty({M64, K64}, a.options().dtype(at::kHalf));
+        auto row_exp_a = torch::empty({M64}, a.options().dtype(at::kFloat));
+        const uint16_t* a_bf_ptr = reinterpret_cast<const uint16_t*>(a.data_ptr<at::BFloat16>());
+        const bool aligned8 = ((reinterpret_cast<uintptr_t>(a_bf_ptr) % 16) == 0) && ((K % 8) == 0);
+        quantize_bf16_rowscale_kernel<<<M, 256, 0, stream>>>(
+            a_bf_ptr,
+            reinterpret_cast<half*>(a_fp16.data_ptr<at::Half>()),
+            row_exp_a.data_ptr<float>(),
+            M64, K64, aligned8,
+            scale_a_ptr, alpha_a);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        const void* a_fp16_ptr = a_fp16.data_ptr();
+        const bool aligned_a_fp16 = ((reinterpret_cast<uintptr_t>(a_fp16_ptr) % 16) == 0) && ((K % 8) == 0);
+        dispatch_fp8_tc<false>(
+            A_FP16, transpose_b,
+            a_fp16_ptr, b_ptr,
+            row_exp_a.data_ptr<float>(), scale_b_ptr, bias_ptr,
+            out_c.data_ptr(),
+            M, N, K,
+            1.0f, alpha_b,
+            A_SCALE_SCALAR, false,
+            false, is_b_e5m2,
+            aligned_a_fp16, aligned_b,
+            out_dtype_code,
+            a.options().dtype(at::kFloat),
+            stream,
+            res_ptr);
+        return out_c;
+    }
+
+    const void* a_ptr = a.data_ptr();
     bool aligned_a = false;
     if (a_mode == A_FP8) {
         aligned_a = ((reinterpret_cast<uintptr_t>(a_ptr) % 16) == 0) && ((K % 16) == 0);
     } else {
         aligned_a = ((reinterpret_cast<uintptr_t>(a_ptr) % 16) == 0) && ((K % 8) == 0);
     }
-    const int b_inner = transpose_b ? K : N;
-    const bool aligned_b = ((reinterpret_cast<uintptr_t>(b_ptr) % 16) == 0) && ((b_inner % 16) == 0);
 
     dispatch_fp8_tc<false>(
         a_mode, transpose_b,
@@ -1373,8 +1743,8 @@ torch::Tensor turing_fp8_gemm_ext(
         aligned_a, aligned_b,
         out_dtype_code,
         a.options().dtype(at::kFloat),
-        stream);
-
+        stream,
+        res_ptr);
     return out_c;
 }
 
@@ -1389,7 +1759,8 @@ torch::Tensor turing_fp8_block128_gemm_ext(
     const c10::optional<torch::Tensor>& bias_opt,
     bool transpose_b,
     const std::string& mode,
-    const std::string& out_dtype) {
+    const std::string& out_dtype,
+    const c10::optional<torch::Tensor>& res_opt) {
 
     TORCH_CHECK(a.is_cuda() && b.is_cuda() && scale_b.is_cuda(), "a, b, and scale_b must be CUDA tensors");
     TORCH_CHECK(a.device() == b.device() && a.device() == scale_b.device(),
@@ -1459,6 +1830,14 @@ torch::Tensor turing_fp8_block128_gemm_ext(
     at::ScalarType out_st = at::kBFloat16;
     const int out_dtype_code = parse_out_dtype(out_dtype, out_st);
     TORCH_CHECK(mode == "fused" || mode == "cublas", "ext mode must be 'fused' or 'cublas'");
+
+    const void* res_ptr = nullptr;
+    if (res_opt.has_value() && res_opt->defined()) {
+        TORCH_CHECK(res_opt->is_cuda() && res_opt->device() == a.device() && res_opt->is_contiguous() &&
+                    res_opt->scalar_type() == out_st && res_opt->numel() == M64 * N64,
+                    "res_opt must be contiguous CUDA tensor matching output shape and dtype");
+        res_ptr = res_opt->data_ptr();
+    }
 
     c10::cuda::CUDAGuard device_guard(a.device());
     cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
@@ -1556,19 +1935,20 @@ torch::Tensor turing_fp8_block128_gemm_ext(
             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
         TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "cublasGemmEx failed in block128 cublas mode");
 
-        size_t total = static_cast<size_t>(M) * N;
-        unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
+        size_t total = static_cast<size_t>(M) * static_cast<size_t>(N);
+        size_t work = ((N & 1) == 0) ? (total >> 1) : total;
+        unsigned int blocks = static_cast<unsigned int>((work + 255) / 256);
         if (out_dtype_code == OUT_FP32_CODE) {
             epilogue_scale_bias_cast_kernel<<<blocks, 256, 0, stream>>>(
                 c_f32.data_ptr<float>(), row_s1_ptr, row_s2_ptr, col_exp_b.data_ptr<float>(),
-                bias_ptr, c_f32.data_ptr<float>(), M, N, scalar_prod, OUT_FP32_CODE);
+                bias_ptr, c_f32.data_ptr<float>(), M, N, scalar_prod, OUT_FP32_CODE, res_ptr);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return c_f32;
         }
         auto out_c = torch::empty({M, N}, a.options().dtype(out_st));
         epilogue_scale_bias_cast_kernel<<<blocks, 256, 0, stream>>>(
             c_f32.data_ptr<float>(), row_s1_ptr, row_s2_ptr, col_exp_b.data_ptr<float>(),
-            bias_ptr, out_c.data_ptr(), M, N, scalar_prod, out_dtype_code);
+            bias_ptr, out_c.data_ptr(), M, N, scalar_prod, out_dtype_code, res_ptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return out_c;
     }
@@ -1598,13 +1978,226 @@ torch::Tensor turing_fp8_block128_gemm_ext(
         aligned_a, aligned_b,
         out_dtype_code,
         a.options().dtype(at::kFloat),
-        stream);
-
+        stream,
+        res_ptr);
     return out_c;
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> turing_fp8_qkv_cublas_prepacked_x_ext(
+    const torch::Tensor& x_fp16,
+    const torch::Tensor& s_x,
+    const torch::Tensor& b_qkv_fp8,
+    const c10::optional<torch::Tensor>& scale_b_opt,
+    double alpha_b_d,
+    const c10::optional<torch::Tensor>& bias_opt,
+    int64_t n0,
+    int64_t n1,
+    int64_t n2) {
+
+    TORCH_CHECK(x_fp16.is_cuda() && s_x.is_cuda() && b_qkv_fp8.is_cuda(),
+                "x_fp16, s_x, and b_qkv_fp8 must be CUDA tensors");
+    TORCH_CHECK(x_fp16.scalar_type() == at::kHalf && x_fp16.dim() == 2 && x_fp16.is_contiguous(),
+                "x_fp16 must be 2D contiguous CUDA float16 [M, K]");
+    bool is_b_e5m2 = false;
+    TORCH_CHECK(is_fp8_type(b_qkv_fp8.scalar_type(), is_b_e5m2) && b_qkv_fp8.dim() == 2 && b_qkv_fp8.is_contiguous(),
+                "b_qkv_fp8 must be 2D contiguous FP8 [N_qkv, K]");
+    TORCH_CHECK(s_x.scalar_type() == at::kFloat && s_x.is_contiguous(),
+                "s_x must be contiguous CUDA float32");
+
+    const int64_t M64 = x_fp16.size(0);
+    const int64_t K64 = x_fp16.size(1);
+    const int64_t N_tot = n0 + n1 + n2;
+    TORCH_CHECK(n0 >= 1 && n1 >= 1 && n2 >= 1 && b_qkv_fp8.size(0) == N_tot && b_qkv_fp8.size(1) == K64,
+                "b_qkv_fp8 shape mismatch against (n0 + n1 + n2, K)");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N_tot <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N_tot, K must be within [1, 2^30]");
+    TORCH_CHECK(s_x.numel() == M64, "s_x numel must equal M");
+
+    const float* scale_b_ptr = nullptr;
+    if (scale_b_opt.has_value() && scale_b_opt->defined()) {
+        TORCH_CHECK(scale_b_opt->is_cuda() && scale_b_opt->is_contiguous() &&
+                    scale_b_opt->scalar_type() == at::kFloat && scale_b_opt->numel() == N_tot,
+                    "scale_b_opt must be contiguous CUDA float32 of length N_tot");
+        scale_b_ptr = scale_b_opt->data_ptr<float>();
+    }
+    const float* bias_ptr = nullptr;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        TORCH_CHECK(bias_opt->is_cuda() && bias_opt->is_contiguous() &&
+                    bias_opt->scalar_type() == at::kFloat && bias_opt->numel() == N_tot,
+                    "bias_opt must be contiguous CUDA float32 of length N_tot");
+        bias_ptr = bias_opt->data_ptr<float>();
+    }
+
+    c10::cuda::CUDAGuard device_guard(x_fp16.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+
+    torch::Tensor b_fp16 = unpack_fp8_tensor_to_fp16(b_qkv_fp8, is_b_e5m2, stream);
+    auto c_f32 = torch::empty({M64, N_tot}, x_fp16.options().dtype(at::kFloat));
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    TORCH_CHECK(
+        cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            static_cast<int>(N_tot), static_cast<int>(M64), static_cast<int>(K64),
+            &one,
+            b_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            x_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            &zero,
+            c_f32.data_ptr<float>(), CUDA_R_32F, static_cast<int>(N_tot),
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+        "cublasGemmEx failed in turing_fp8_qkv_cublas_prepacked_x");
+
+    auto bf16_opts = x_fp16.options().dtype(at::kBFloat16);
+    auto out0 = torch::empty({M64, n0}, bf16_opts);
+    auto out1 = torch::empty({M64, n1}, bf16_opts);
+    auto out2 = torch::empty({M64, n2}, bf16_opts);
+
+    const size_t total = static_cast<size_t>(M64) * static_cast<size_t>(N_tot);
+    const size_t blocks = (total + 255) / 256;
+    TORCH_CHECK(blocks <= 2147483647ULL, "fp8 qkv split epilogue grid exceeds CUDA maxGridSize.x");
+
+    epilogue_split3_scale_bias_bf16_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+        c_f32.data_ptr<float>(),
+        s_x.data_ptr<float>(),
+        scale_b_ptr,
+        bias_ptr,
+        reinterpret_cast<__nv_bfloat16*>(out0.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(out1.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(out2.data_ptr<at::BFloat16>()),
+        M64, n0, n1, n2, static_cast<float>(alpha_b_d));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out0, out1, out2};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> turing_fp8_gate_up_swiglu_pack_cublas_prepacked_x_ext(
+    const torch::Tensor& x_fp16,
+    const torch::Tensor& s_x,
+    const torch::Tensor& b_gu_fp8,
+    const c10::optional<torch::Tensor>& scale_b_opt,
+    double alpha_b_d,
+    const c10::optional<torch::Tensor>& bias_opt) {
+
+    TORCH_CHECK(x_fp16.is_cuda() && s_x.is_cuda() && b_gu_fp8.is_cuda(),
+                "x_fp16, s_x, and b_gu_fp8 must be CUDA tensors");
+    TORCH_CHECK(x_fp16.scalar_type() == at::kHalf && x_fp16.dim() == 2 && x_fp16.is_contiguous(),
+                "x_fp16 must be 2D contiguous CUDA float16 [M, K]");
+    bool is_b_e5m2 = false;
+    TORCH_CHECK(is_fp8_type(b_gu_fp8.scalar_type(), is_b_e5m2) && b_gu_fp8.dim() == 2 && b_gu_fp8.is_contiguous(),
+                "b_gu_fp8 must be 2D contiguous FP8 [2 * mlp, K]");
+    TORCH_CHECK(s_x.scalar_type() == at::kFloat && s_x.is_contiguous(),
+                "s_x must be contiguous CUDA float32");
+
+    const int64_t M64 = x_fp16.size(0);
+    const int64_t K64 = x_fp16.size(1);
+    const int64_t N_gu = b_gu_fp8.size(0);
+    TORCH_CHECK(b_gu_fp8.size(1) == K64 && (N_gu % 2) == 0 && N_gu >= 2,
+                "b_gu_fp8 must have shape [2 * mlp, K]");
+    const int64_t mlp64 = N_gu / 2;
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N_gu <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, 2*mlp, K must be within [1, 2^30]");
+    TORCH_CHECK(s_x.numel() == M64, "s_x numel must equal M");
+
+    const float* scale_b_ptr = nullptr;
+    if (scale_b_opt.has_value() && scale_b_opt->defined()) {
+        TORCH_CHECK(scale_b_opt->is_cuda() && scale_b_opt->is_contiguous() &&
+                    scale_b_opt->scalar_type() == at::kFloat && scale_b_opt->numel() == N_gu,
+                    "scale_b_opt must be contiguous CUDA float32 of length 2 * mlp");
+        scale_b_ptr = scale_b_opt->data_ptr<float>();
+    }
+    const float* bias_ptr = nullptr;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        TORCH_CHECK(bias_opt->is_cuda() && bias_opt->is_contiguous() &&
+                    bias_opt->scalar_type() == at::kFloat && bias_opt->numel() == N_gu,
+                    "bias_opt must be contiguous CUDA float32 of length 2 * mlp");
+        bias_ptr = bias_opt->data_ptr<float>();
+    }
+
+    c10::cuda::CUDAGuard device_guard(x_fp16.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+
+    torch::Tensor b_fp16 = unpack_fp8_tensor_to_fp16(b_gu_fp8, is_b_e5m2, stream);
+    auto c_gu_f32 = torch::empty({M64, N_gu}, x_fp16.options().dtype(at::kFloat));
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    TORCH_CHECK(
+        cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            static_cast<int>(N_gu), static_cast<int>(M64), static_cast<int>(K64),
+            &one,
+            b_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            x_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            &zero,
+            c_gu_f32.data_ptr<float>(), CUDA_R_32F, static_cast<int>(N_gu),
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+        "cublasGemmEx failed in turing_fp8_gate_up_swiglu_pack_cublas_prepacked_x");
+
+    auto out_fp16 = torch::empty({M64, mlp64}, x_fp16.options().dtype(at::kHalf));
+    auto out_scales = torch::empty({M64}, x_fp16.options().dtype(at::kFloat));
+
+    const float* c_ptr = c_gu_f32.data_ptr<float>();
+    const float* sa_ptr = s_x.data_ptr<float>();
+    half* out_ptr = reinterpret_cast<half*>(out_fp16.data_ptr<at::Half>());
+    float* sout_ptr = out_scales.data_ptr<float>();
+    const float alpha_b = static_cast<float>(alpha_b_d);
+
+    const bool aligned8 = ((mlp64 % 8) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(c_ptr) % 16u) == 0u) &&
+                          ((scale_b_ptr == nullptr) || ((reinterpret_cast<uintptr_t>(scale_b_ptr) % 16u) == 0u)) &&
+                          ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u);
+
+    if (aligned8 && mlp64 <= 4096) {
+        fp8_rescale_swiglu_rowscale_pack_reg_kernel<256, 2><<<static_cast<unsigned int>(M64), 256, 0, stream>>>(
+            c_ptr, sa_ptr, scale_b_ptr, bias_ptr, out_ptr, sout_ptr, M64, mlp64, alpha_b);
+    } else if (aligned8 && mlp64 <= 16384) {
+        fp8_rescale_swiglu_rowscale_pack_reg_kernel<512, 4><<<static_cast<unsigned int>(M64), 512, 0, stream>>>(
+            c_ptr, sa_ptr, scale_b_ptr, bias_ptr, out_ptr, sout_ptr, M64, mlp64, alpha_b);
+    } else {
+        fp8_rescale_swiglu_rowscale_pack_stream_kernel<<<static_cast<unsigned int>(M64), 256, 0, stream>>>(
+            c_ptr, sa_ptr, scale_b_ptr, bias_ptr, out_ptr, sout_ptr, M64, mlp64, alpha_b);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_fp16, out_scales};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("turing_fp8_gemm_ext", &turing_fp8_gemm_ext, "SM 7.5 lossless register-unpack FP8 Tensor Core GEMM");
-    m.def("turing_fp8_block128_gemm_ext", &turing_fp8_block128_gemm_ext, "SM 7.5 block-128 scaled FP8 Tensor Core GEMM");
+    m.def(
+        "turing_fp8_gemm_ext",
+        &turing_fp8_gemm_ext,
+        py::arg("a"),
+        py::arg("b"),
+        py::arg("scale_a_opt"),
+        py::arg("scale_b_opt"),
+        py::arg("alpha_a_d"),
+        py::arg("alpha_b_d"),
+        py::arg("bias_opt"),
+        py::arg("transpose_b"),
+        py::arg("mode"),
+        py::arg("out_dtype"),
+        py::arg("res_opt") = c10::nullopt,
+        "SM 7.5 lossless register-unpack FP8 Tensor Core GEMM");
+    m.def(
+        "turing_fp8_block128_gemm_ext",
+        &turing_fp8_block128_gemm_ext,
+        py::arg("a"),
+        py::arg("b"),
+        py::arg("scale_a_opt"),
+        py::arg("alpha_a_d"),
+        py::arg("a_scale_mode_i64"),
+        py::arg("scale_b"),
+        py::arg("b_is_2d_128"),
+        py::arg("bias_opt"),
+        py::arg("transpose_b"),
+        py::arg("mode"),
+        py::arg("out_dtype"),
+        py::arg("res_opt") = c10::nullopt,
+        "SM 7.5 block-128 scaled FP8 Tensor Core GEMM");
     m.def("unpack_fp8_to_fp16", &unpack_fp8_to_fp16, "Fast vectorized SWAR FP8 (E4M3/E5M2) -> FP16 unpack");
+    m.def("turing_fp8_qkv_cublas_prepacked_x_ext", &turing_fp8_qkv_cublas_prepacked_x_ext, "SM 7.5 FP8 fused QKV cuBLAS path from pre-packed (x_fp16, s_x)");
+    m.def("turing_fp8_gate_up_swiglu_pack_cublas_prepacked_x_ext", &turing_fp8_gate_up_swiglu_pack_cublas_prepacked_x_ext, "SM 7.5 FP8 fused Gate+Up + SwiGLU + 2^E pack");
 }
