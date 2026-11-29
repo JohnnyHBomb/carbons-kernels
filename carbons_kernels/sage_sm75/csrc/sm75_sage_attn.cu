@@ -1,12 +1,16 @@
-// SM 7.5 (Turing) SageAttention-1:
+// SM 7.5 (Turing) SageAttention-1 + Incremental Pre-Quantized KV Cache + Split-KV Decode:
 //   1. O(S*D) Vectorized Pre-Pass (LDG.E.128):
 //      - Optional deterministic per-KV-head channel mean K-smoothing (K_tilde = K - mean_s(K))
 //      - Symmetric INT8 quantization per 16-row Q warp-tile (BLK_Q=16) and 64-row K tile (BLK_K=64)
+//        or per-token K scale in SageKVCache
 //      - Lossless per-KV-head 2^E BF16->FP16 micro-scaling on V (skipped zero-copy when V is FP16)
-//   2. Fused Online-Softmax Attention Kernel (sm75_sage_attn_fwd_kernel):
-//      - Q_int8 @ K_int8^T on 2x-rate INT8 Tensor Cores (mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32)
-//      - Base-2 FP32 Online Softmax (causal & non-causal, GQA, arbitrary unaligned S_q / S_kv, O(1) extra VRAM)
-//      - P_fp16 @ V_fp16 on full-rate FP16 Tensor Cores (mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 + LDSM)
+//   2. Incremental SageKVCache Update Kernels:
+//      - Single-launch fused K_int8 + V_fp16 append/update for S_new=1 decode (with lazy 2^E V rescale on outlier growth)
+//      - Vectorized chunk update for prefill / speculative multi-token chunks
+//   3. Fused Online-Softmax Attention Kernels:
+//      - sm75_sage_attn_fwd_kernel: Br=64, Bc=64 prefill/DiT kernel (IMMA.8816.S8.S8 + HMMA.1688.F32)
+//      - sm75_sage_splitkv_decode_kernel + sm75_sage_splitkv_combine_kernel:
+//        GQA-grouped M=16 + 4-warp intra-CTA KV split + inter-CTA Split-KV LSE reduction with inline per-row Q INT8 quant
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -17,11 +21,14 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <tuple>
 
 namespace {
+
+constexpr int UNINIT_SHIFT_SENTINEL = INT_MIN;
 
 enum class OutType : int {
     FP16 = 0,
@@ -67,6 +74,28 @@ __device__ __forceinline__ int compute_bf16_pow2_shift(uint16_t max_abs_bits) {
     return shift < -126 ? -126 : (shift > 113 ? 113 : shift);
 }
 
+// Minimum shift such that max_abs * 2^(-shift) <= 65280 <= FP16_MAX (65504)
+__device__ __forceinline__ int compute_bf16_min_safe_shift(uint16_t max_abs_bits) {
+    if (max_abs_bits == 0u) {
+        return UNINIT_SHIFT_SENTINEL;
+    }
+    int biased = static_cast<int>(max_abs_bits >> 7);
+    int e_unbiased = (biased == 0) ? -126 : (biased - 127);
+    int shift = e_unbiased - 15;
+    return shift < -126 ? -126 : (shift > 113 ? 113 : shift);
+}
+
+// Headroom shift mapping max_abs into [8192, 16384) so 4x..8x future V growth needs zero rescaling
+__device__ __forceinline__ int compute_bf16_headroom_shift(uint16_t max_abs_bits) {
+    if (max_abs_bits == 0u) {
+        return UNINIT_SHIFT_SENTINEL;
+    }
+    int biased = static_cast<int>(max_abs_bits >> 7);
+    int e_unbiased = (biased == 0) ? -126 : (biased - 127);
+    int shift = e_unbiased - 13;
+    return shift < -126 ? -126 : (shift > 113 ? 113 : shift);
+}
+
 __device__ __forceinline__ uint16_t vec8_bf16_max_abs(const RawVec8U16& v) {
     uint16_t m0 = max(static_cast<uint16_t>(v.u[0] & 0x7FFFu), static_cast<uint16_t>(v.u[1] & 0x7FFFu));
     uint16_t m1 = max(static_cast<uint16_t>(v.u[2] & 0x7FFFu), static_cast<uint16_t>(v.u[3] & 0x7FFFu));
@@ -85,6 +114,23 @@ __device__ __forceinline__ uint4 convert_bf16vec8_to_fp16_scaled(const RawVec8U1
     out.y = *reinterpret_cast<uint32_t*>(&h1);
     out.z = *reinterpret_cast<uint32_t*>(&h2);
     out.w = *reinterpret_cast<uint32_t*>(&h3);
+    return out;
+}
+
+__device__ __forceinline__ uint4 rescale_fp16vec8_f32(uint4 in_u4, float factor) {
+    __half2 h0 = *reinterpret_cast<const __half2*>(&in_u4.x);
+    __half2 h1 = *reinterpret_cast<const __half2*>(&in_u4.y);
+    __half2 h2 = *reinterpret_cast<const __half2*>(&in_u4.z);
+    __half2 h3 = *reinterpret_cast<const __half2*>(&in_u4.w);
+    __half2 o0 = __floats2half2_rn(__low2float(h0) * factor, __high2float(h0) * factor);
+    __half2 o1 = __floats2half2_rn(__low2float(h1) * factor, __high2float(h1) * factor);
+    __half2 o2 = __floats2half2_rn(__low2float(h2) * factor, __high2float(h2) * factor);
+    __half2 o3 = __floats2half2_rn(__low2float(h3) * factor, __high2float(h3) * factor);
+    uint4 out;
+    out.x = *reinterpret_cast<uint32_t*>(&o0);
+    out.y = *reinterpret_cast<uint32_t*>(&o1);
+    out.z = *reinterpret_cast<uint32_t*>(&o2);
+    out.w = *reinterpret_cast<uint32_t*>(&o3);
     return out;
 }
 
@@ -567,6 +613,342 @@ __global__ __launch_bounds__(256) void sage_pack_v_pow2_bf16_kernel(
 }
 
 // ============================================================================
+// 4B. Incremental SageKVCache Update Kernels (Single-Launch Decode + Chunk Prefill)
+// ============================================================================
+
+// Single-launch fused S_new=1 decode KV update:
+//   - Warp 0 quantizes k_new[b, h_kv, 0, :] (minus frozen mean_K if SMOOTH_K) -> K_int8 + scale_K[pos]
+//   - Warp 1 (plus all 4 warps on rare 2^E exponent growth) updates V_fp16 + scale_V / shift_V
+template <int D, bool K_BF16, bool V_BF16, bool SMOOTH_K>
+__global__ __launch_bounds__(128) void sage_kv_cache_append_one_kernel(
+    const uint16_t* __restrict__ K_new,
+    const uint16_t* __restrict__ V_new,
+    const float* __restrict__ mean_K,
+    int8_t* __restrict__ K_int8,
+    float* __restrict__ scale_K,
+    half* __restrict__ V_fp16,
+    float* __restrict__ scale_V,
+    int32_t* __restrict__ shift_V,
+    int64_t stride_kb, int64_t stride_kh,
+    int64_t stride_vb, int64_t stride_vh,
+    int H_kv, int max_seq_pad64, int pos, int existing_seq_len,
+    bool aligned_k, bool aligned_v) {
+
+    constexpr int VECS_PER_ROW = D / 8;  // 8 (D=64) or 16 (D=128)
+
+    const int bh = blockIdx.x;
+    const int b = bh / H_kv;
+    const int h_kv = bh % H_kv;
+    const int tid = threadIdx.x;
+
+    // 1. Warp 0 updates K_int8[bh, pos, :] and scale_K[bh, pos]
+    if (tid < 32) {
+        float vf[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float local_max = 0.0f;
+        if (tid < VECS_PER_ROW) {
+            const int col = tid * 8;
+            const uint16_t* k_row = K_new + static_cast<int64_t>(b) * stride_kb +
+                                    static_cast<int64_t>(h_kv) * stride_kh + col;
+            RawVec8U16 raw = load_strided_vec8_u16(k_row, aligned_k);
+            float mk[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            if constexpr (SMOOTH_K) {
+                const float* mk_ptr = mean_K + static_cast<int64_t>(bh) * D + col;
+                float4 lo = __ldg(reinterpret_cast<const float4*>(mk_ptr));
+                float4 hi = __ldg(reinterpret_cast<const float4*>(mk_ptr + 4));
+                mk[0] = lo.x; mk[1] = lo.y; mk[2] = lo.z; mk[3] = lo.w;
+                mk[4] = hi.x; mk[5] = hi.y; mk[6] = hi.z; mk[7] = hi.w;
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float val = bits16_to_f32<K_BF16>(raw.u[i]);
+                if constexpr (SMOOTH_K) {
+                    val -= mk[i];
+                }
+                vf[i] = val;
+                local_max = fmaxf(local_max, fabsf(val));
+            }
+        }
+        #pragma unroll
+        for (int mask = (VECS_PER_ROW >> 1); mask >= 1; mask >>= 1) {
+            local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, mask));
+        }
+        if (tid == 0) {
+            scale_K[static_cast<int64_t>(bh) * max_seq_pad64 + pos] = local_max * (1.0f / 127.0f);
+        }
+        if (tid < VECS_PER_ROW) {
+            const int col = tid * 8;
+            const float inv_s = compute_s8_inv_scale(local_max);
+            uint2 packed = pack_f32x8_to_s8x8(vf, local_max, inv_s);
+            int8_t* dst = K_int8 + (static_cast<int64_t>(bh) * max_seq_pad64 + pos) * D + col;
+            *reinterpret_cast<uint2*>(dst) = packed;
+        }
+    }
+
+    // 2. Update V_fp16[bh, pos, :] (+ lazy in-place 2^E rescale if BF16 exponent grows)
+    if constexpr (!V_BF16) {
+        if (tid >= 32 && tid < 32 + VECS_PER_ROW) {
+            const int lane_v = tid - 32;
+            const int col = lane_v * 8;
+            const uint16_t* v_row = V_new + static_cast<int64_t>(b) * stride_vb +
+                                    static_cast<int64_t>(h_kv) * stride_vh + col;
+            RawVec8U16 raw = load_strided_vec8_u16(v_row, aligned_v);
+            half* dst = V_fp16 + (static_cast<int64_t>(bh) * max_seq_pad64 + pos) * D + col;
+            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&raw);
+            if (lane_v == 0 && shift_V[bh] == UNINIT_SHIFT_SENTINEL) {
+                shift_V[bh] = 0;
+                scale_V[bh] = 1.0f;
+            }
+        }
+    } else {
+        __shared__ int smem_ctrl[3];  // [need_rescale, old_shift, active_shift]
+        RawVec8U16 raw_v{};
+        uint32_t vmax = 0u;
+
+        if (tid >= 32 && tid < 32 + VECS_PER_ROW) {
+            const int lane_v = tid - 32;
+            const int col = lane_v * 8;
+            const uint16_t* v_row = V_new + static_cast<int64_t>(b) * stride_vb +
+                                    static_cast<int64_t>(h_kv) * stride_vh + col;
+            raw_v = load_strided_vec8_u16(v_row, aligned_v);
+            vmax = static_cast<uint32_t>(vec8_bf16_max_abs(raw_v));
+        }
+        if (tid >= 32 && tid < 64) {
+            #pragma unroll
+            for (int mask = (VECS_PER_ROW >> 1); mask >= 1; mask >>= 1) {
+                vmax = max(vmax, __shfl_xor_sync(0xffffffffu, vmax, mask));
+            }
+            if (tid == 32) {
+                int cur_shift = shift_V[bh];
+                int active_shift = (cur_shift == UNINIT_SHIFT_SENTINEL) ? 0 : cur_shift;
+                int need_rescale = 0;
+                if (vmax > 0u) {
+                    const uint16_t max_u16 = static_cast<uint16_t>(vmax);
+                    const int min_req = compute_bf16_min_safe_shift(max_u16);
+                    const int pref = compute_bf16_headroom_shift(max_u16);
+                    if (cur_shift == UNINIT_SHIFT_SENTINEL) {
+                        active_shift = pref;
+                        shift_V[bh] = active_shift;
+                        scale_V[bh] = exp2_clamped(active_shift);
+                    } else if (min_req > cur_shift) {
+                        active_shift = pref;
+                        need_rescale = (existing_seq_len > 0) ? 1 : 0;
+                        shift_V[bh] = active_shift;
+                        scale_V[bh] = exp2_clamped(active_shift);
+                    }
+                } else if (cur_shift == UNINIT_SHIFT_SENTINEL) {
+                    scale_V[bh] = 0.0f;
+                }
+                smem_ctrl[0] = need_rescale;
+                smem_ctrl[1] = cur_shift;
+                smem_ctrl[2] = active_shift;
+            }
+        }
+        __syncthreads();
+
+        if (smem_ctrl[0] != 0) {
+            const float factor = exp2_clamped(smem_ctrl[1] - smem_ctrl[2]);
+            constexpr int ROWS_STEP = 128 / VECS_PER_ROW;
+            const int r_off = tid / VECS_PER_ROW;
+            const int col = (tid % VECS_PER_ROW) * 8;
+            half* head_v = V_fp16 + static_cast<int64_t>(bh) * max_seq_pad64 * D;
+            for (int s = r_off; s < existing_seq_len; s += ROWS_STEP) {
+                if (s != pos) {
+                    uint4* ptr = reinterpret_cast<uint4*>(head_v + static_cast<int64_t>(s) * D + col);
+                    *ptr = rescale_fp16vec8_f32(*ptr, factor);
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid >= 32 && tid < 32 + VECS_PER_ROW) {
+            const int lane_v = tid - 32;
+            const int col = lane_v * 8;
+            const float inv_s = (vmax == 0u) ? 0.0f : exp2_clamped(-smem_ctrl[2]);
+            uint4 out_vec = (vmax == 0u) ? make_uint4(0u, 0u, 0u, 0u) : convert_bf16vec8_to_fp16_scaled(raw_v, inv_s);
+            half* dst = V_fp16 + (static_cast<int64_t>(bh) * max_seq_pad64 + pos) * D + col;
+            *reinterpret_cast<uint4*>(dst) = out_vec;
+        }
+    }
+}
+
+// Per-token K INT8 quantizer for multi-token prefill / chunk updates into SageKVCache
+template <int D, bool K_BF16, bool SMOOTH_K>
+__global__ __launch_bounds__((D == 128) ? 256 : 128) void sage_kv_cache_quant_k_chunk_kernel(
+    const uint16_t* __restrict__ K_new,
+    const float* __restrict__ mean_K,
+    int8_t* __restrict__ K_int8,
+    float* __restrict__ scale_K,
+    int64_t stride_kb, int64_t stride_kh, int64_t stride_ks,
+    int H_kv, int S_new, int max_seq_pad64, int pos, int blocks_per_head, bool aligned_k) {
+
+    constexpr int VECS_PER_ROW = D / 8;  // 8 or 16 threads per row, 16 rows per CTA
+    const int blk_idx = blockIdx.x;
+    const int s_blk = blk_idx % blocks_per_head;
+    const int bh = blk_idx / blocks_per_head;
+    const int b = bh / H_kv;
+    const int h_kv = bh % H_kv;
+
+    const int tid = threadIdx.x;
+    const int r_in_blk = tid / VECS_PER_ROW;
+    const int vec_id = tid % VECS_PER_ROW;
+    const int col = vec_id * 8;
+    const int s_local = s_blk * 16 + r_in_blk;
+    if (s_local >= S_new) {
+        return;
+    }
+
+    const uint16_t* k_row = K_new + static_cast<int64_t>(b) * stride_kb +
+                            static_cast<int64_t>(h_kv) * stride_kh +
+                            static_cast<int64_t>(s_local) * stride_ks + col;
+    RawVec8U16 raw = load_strided_vec8_u16(k_row, aligned_k);
+
+    float mk[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if constexpr (SMOOTH_K) {
+        const float* mk_ptr = mean_K + static_cast<int64_t>(bh) * D + col;
+        float4 lo = __ldg(reinterpret_cast<const float4*>(mk_ptr));
+        float4 hi = __ldg(reinterpret_cast<const float4*>(mk_ptr + 4));
+        mk[0] = lo.x; mk[1] = lo.y; mk[2] = lo.z; mk[3] = lo.w;
+        mk[4] = hi.x; mk[5] = hi.y; mk[6] = hi.z; mk[7] = hi.w;
+    }
+
+    float vf[8];
+    float local_max = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float val = bits16_to_f32<K_BF16>(raw.u[i]);
+        if constexpr (SMOOTH_K) {
+            val -= mk[i];
+        }
+        vf[i] = val;
+        local_max = fmaxf(local_max, fabsf(val));
+    }
+
+    #pragma unroll
+    for (int mask = (VECS_PER_ROW >> 1); mask >= 1; mask >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, mask));
+    }
+
+    const int dst_pos = pos + s_local;
+    if (vec_id == 0) {
+        scale_K[static_cast<int64_t>(bh) * max_seq_pad64 + dst_pos] = local_max * (1.0f / 127.0f);
+    }
+    const float inv_s = compute_s8_inv_scale(local_max);
+    uint2 packed = pack_f32x8_to_s8x8(vf, local_max, inv_s);
+    int8_t* dst = K_int8 + (static_cast<int64_t>(bh) * max_seq_pad64 + dst_pos) * D + col;
+    *reinterpret_cast<uint2*>(dst) = packed;
+}
+
+template <int D>
+__global__ __launch_bounds__(256) void sage_kv_cache_update_v_scale_and_rescale_kernel(
+    const uint32_t* __restrict__ chunk_max_u32,
+    half* __restrict__ V_fp16,
+    float* __restrict__ scale_V,
+    int32_t* __restrict__ shift_V,
+    int max_seq_pad64, int pos, int S_new, int existing_seq_len) {
+
+    constexpr int VECS_PER_ROW = D / 8;
+    constexpr int ROWS_STEP = 256 / VECS_PER_ROW;
+
+    __shared__ int smem_ctrl[3];
+    const int bh = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    if (tid == 0) {
+        const uint16_t max_u16 = static_cast<uint16_t>(chunk_max_u32[bh]);
+        int cur_shift = shift_V[bh];
+        int active_shift = (cur_shift == UNINIT_SHIFT_SENTINEL) ? 0 : cur_shift;
+        int need_rescale = 0;
+        if (max_u16 > 0u) {
+            const int min_req = compute_bf16_min_safe_shift(max_u16);
+            const int pref = compute_bf16_headroom_shift(max_u16);
+            if (cur_shift == UNINIT_SHIFT_SENTINEL) {
+                active_shift = pref;
+                shift_V[bh] = active_shift;
+                scale_V[bh] = exp2_clamped(active_shift);
+            } else if (min_req > cur_shift) {
+                active_shift = pref;
+                need_rescale = (existing_seq_len > 0) ? 1 : 0;
+                shift_V[bh] = active_shift;
+                scale_V[bh] = exp2_clamped(active_shift);
+            }
+        } else if (cur_shift == UNINIT_SHIFT_SENTINEL) {
+            scale_V[bh] = 0.0f;
+        }
+        smem_ctrl[0] = need_rescale;
+        smem_ctrl[1] = cur_shift;
+        smem_ctrl[2] = active_shift;
+    }
+    __syncthreads();
+
+    if (smem_ctrl[0] != 0) {
+        const float factor = exp2_clamped(smem_ctrl[1] - smem_ctrl[2]);
+        const int r_off = tid / VECS_PER_ROW;
+        const int col = (tid % VECS_PER_ROW) * 8;
+        half* head_v = V_fp16 + static_cast<int64_t>(bh) * max_seq_pad64 * D;
+        for (int s = r_off; s < existing_seq_len; s += ROWS_STEP) {
+            if (s < pos || s >= pos + S_new) {
+                uint4* ptr = reinterpret_cast<uint4*>(head_v + static_cast<int64_t>(s) * D + col);
+                *ptr = rescale_fp16vec8_f32(*ptr, factor);
+            }
+        }
+    }
+}
+
+template <int D, bool V_BF16>
+__global__ __launch_bounds__(256) void sage_kv_cache_pack_v_chunk_kernel(
+    const uint16_t* __restrict__ V_new,
+    const int32_t* __restrict__ shift_V,
+    float* __restrict__ scale_V,
+    int32_t* __restrict__ shift_V_mut,
+    half* __restrict__ V_fp16,
+    int64_t stride_vb, int64_t stride_vh, int64_t stride_vs,
+    int H_kv, int S_new, int max_seq_pad64, int pos, int blocks_per_head, bool aligned_v) {
+
+    constexpr int VECS_PER_ROW = D / 8;
+    constexpr int ROWS_PER_CTA = 256 / VECS_PER_ROW;
+
+    const int blk_idx = blockIdx.x;
+    const int s_blk = blk_idx % blocks_per_head;
+    const int bh = blk_idx / blocks_per_head;
+    const int b = bh / H_kv;
+    const int h_kv = bh % H_kv;
+
+    const int tid = threadIdx.x;
+    const int r_in_blk = tid / VECS_PER_ROW;
+    const int vec_id = tid % VECS_PER_ROW;
+    const int col = vec_id * 8;
+    const int s_local = s_blk * ROWS_PER_CTA + r_in_blk;
+
+    if constexpr (!V_BF16) {
+        if (s_blk == 0 && tid == 0 && shift_V[bh] == UNINIT_SHIFT_SENTINEL) {
+            shift_V_mut[bh] = 0;
+            scale_V[bh] = 1.0f;
+        }
+    }
+    if (s_local >= S_new) {
+        return;
+    }
+
+    const uint16_t* v_row = V_new + static_cast<int64_t>(b) * stride_vb +
+                            static_cast<int64_t>(h_kv) * stride_vh +
+                            static_cast<int64_t>(s_local) * stride_vs + col;
+    RawVec8U16 raw = load_strided_vec8_u16(v_row, aligned_v);
+    uint4 out_vec;
+    if constexpr (!V_BF16) {
+        out_vec = *reinterpret_cast<const uint4*>(&raw);
+    } else {
+        const int sh = __ldg(shift_V + bh);
+        if (sh == UNINIT_SHIFT_SENTINEL) {
+            out_vec = make_uint4(0u, 0u, 0u, 0u);
+        } else {
+            out_vec = convert_bf16vec8_to_fp16_scaled(raw, exp2_clamped(-sh));
+        }
+    }
+    half* dst = V_fp16 + (static_cast<int64_t>(bh) * max_seq_pad64 + pos + s_local) * D + col;
+    *reinterpret_cast<uint4*>(dst) = out_vec;
+}
+
+// ============================================================================
 // 5. Fused SM 7.5 SageAttention-1 Forward Kernel (IMMA.8816.S8.S8 + HMMA.1688.F32)
 // ============================================================================
 template <int D, bool V_PADDED>
@@ -589,12 +971,24 @@ __device__ __forceinline__ void load_v_fp16_tile_to_smem(
     const int col = vec_id * 8;
 
     if constexpr (V_PADDED) {
-        #pragma unroll
-        for (int p = 0; p < PASSES; ++p) {
-            const int r = p * ROWS_PER_PASS + r_in_pass;
-            const uint4 vec = __ldg(reinterpret_cast<const uint4*>(
-                v_head + static_cast<int64_t>(kv_start + r) * D + col));
-            *reinterpret_cast<uint4*>(smem_v + swiz_hd_offset<D>(r, col)) = vec;
+        if (kv_start + 64 <= S_kv) {
+            #pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                const int r = p * ROWS_PER_PASS + r_in_pass;
+                const uint4 vec = __ldg(reinterpret_cast<const uint4*>(
+                    v_head + static_cast<int64_t>(kv_start + r) * D + col));
+                *reinterpret_cast<uint4*>(smem_v + swiz_hd_offset<D>(r, col)) = vec;
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < PASSES; ++p) {
+                const int r = p * ROWS_PER_PASS + r_in_pass;
+                const int g_s = kv_start + r;
+                const uint4 vec = (g_s < S_kv)
+                    ? __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<int64_t>(g_s) * D + col))
+                    : make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(smem_v + swiz_hd_offset<D>(r, col)) = vec;
+            }
         }
     } else {
         if (aligned_v && (kv_start + 64 <= S_kv)) {
@@ -644,8 +1038,8 @@ __device__ __forceinline__ void store_attn_out_pair(
     }
 }
 
-template <int D, bool CAUSAL, bool V_PADDED>
-__global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
+template <int D, bool CAUSAL, bool V_PADDED, bool PER_TOKEN_SK = false>
+__global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_fwd_kernel(
     const int8_t* __restrict__ Q_int8,
     const float* __restrict__ scale_Q,
     const int8_t* __restrict__ K_int8,
@@ -657,6 +1051,7 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
     int64_t stride_vb, int64_t stride_vh, int64_t stride_vs,
     int H_q, int H_kv, int gqa_ratio,
     int S_q, int S_kv, int S_q_pad64, int S_kv_pad64,
+    int causal_q_offset,
     float sm_scale_log2e,
     bool aligned_v) {
 
@@ -675,6 +1070,7 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
     constexpr int S8_PASSES = 64 / S8_ROWS_PER_PASS;
 
     __shared__ alignas(16) half smem_buf[Bc * D];
+    __shared__ float smem_sk[PER_TOKEN_SK ? Bc : 1];
     uint16_t* const smem_s8_b16 = reinterpret_cast<uint16_t*>(smem_buf);
 
     const int h_q = blockIdx.x;
@@ -697,8 +1093,10 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
     const int qr1 = qr0 + 8;
     const int gq0 = q_start + qr0;
     const int gq1 = q_start + qr1;
+    const int gq0_c = gq0 + causal_q_offset;
+    const int gq1_c = gq1 + causal_q_offset;
 
-    const int max_q_in_cta = min(q_start + Br - 1, S_q - 1);
+    const int max_q_in_cta = min(q_start + Br - 1, S_q - 1) + causal_q_offset;
     const int max_valid_k = CAUSAL ? min(S_kv - 1, max_q_in_cta) : (S_kv - 1);
 
     const int64_t o_head_off = (static_cast<int64_t>(b) * H_q + h_q) * S_q * D;
@@ -721,7 +1119,9 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
     const int8_t* q_head_s8 = Q_int8 + bh_q * S_q_pad64 * D;
     const float* scale_q_head = scale_Q + bh_q * (S_q_pad64 / 16);
     const int8_t* k_head_s8 = K_int8 + bh_kv * S_kv_pad64 * D;
-    const float* scale_k_head = scale_K + bh_kv * (S_kv_pad64 / 64);
+    const float* scale_k_head = PER_TOKEN_SK
+        ? (scale_K + bh_kv * S_kv_pad64)
+        : (scale_K + bh_kv * (S_kv_pad64 / 64));
     const half* v_head = V_PADDED
         ? (V_fp16 + bh_kv * S_kv_pad64 * D)
         : (V_fp16 + static_cast<int64_t>(b) * stride_vb + static_cast<int64_t>(h_kv) * stride_vh);
@@ -758,6 +1158,11 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
         const uint4 kv0 = __ldg(reinterpret_cast<const uint4*>(
             k_head_s8 + static_cast<int64_t>(r) * D + s8_col_bytes));
         *reinterpret_cast<uint4*>(smem_s8_b16 + swiz_b16_offset<D_B16>(r, s8_col_b16)) = kv0;
+    }
+    if constexpr (PER_TOKEN_SK) {
+        if (tid < Bc) {
+            smem_sk[tid] = (tid < S_kv) ? __ldg(scale_k_head + tid) : 0.0f;
+        }
     }
     __syncthreads();
 
@@ -805,25 +1210,35 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
                 }
             }
 
-            // 2. Per-tile FP32 dequant + base-2 Online Softmax -> FP16 P fragments
-            const float tile_scale = sq_log2e * __ldg(scale_k_head + kt);
-            const bool check_bounds = (CAUSAL && (kv_start + (Bc - 1) > q_start)) || (kv_start + Bc > S_kv);
+            // 2. Per-tile / per-token FP32 dequant + base-2 Online Softmax -> FP16 P fragments
+            const float tile_scale = PER_TOKEN_SK ? 0.0f : (sq_log2e * __ldg(scale_k_head + kt));
+            const bool check_bounds = (CAUSAL && (kv_start + (Bc - 1) > (q_start + causal_q_offset))) || (kv_start + Bc > S_kv);
 
             float s_f32[N_BC][4];
             #pragma unroll
             for (int nb = 0; nb < N_BC; ++nb) {
-                s_f32[nb][0] = __int2float_rn(s_lo[nb][0]) * tile_scale;
-                s_f32[nb][1] = __int2float_rn(s_lo[nb][1]) * tile_scale;
-                s_f32[nb][2] = __int2float_rn(s_hi[nb][0]) * tile_scale;
-                s_f32[nb][3] = __int2float_rn(s_hi[nb][1]) * tile_scale;
+                if constexpr (PER_TOKEN_SK) {
+                    const int kc0 = nb * 8 + tid_in_grp * 2;
+                    const float ts0 = sq_log2e * smem_sk[kc0];
+                    const float ts1 = sq_log2e * smem_sk[kc0 + 1];
+                    s_f32[nb][0] = __int2float_rn(s_lo[nb][0]) * ts0;
+                    s_f32[nb][1] = __int2float_rn(s_lo[nb][1]) * ts1;
+                    s_f32[nb][2] = __int2float_rn(s_hi[nb][0]) * ts0;
+                    s_f32[nb][3] = __int2float_rn(s_hi[nb][1]) * ts1;
+                } else {
+                    s_f32[nb][0] = __int2float_rn(s_lo[nb][0]) * tile_scale;
+                    s_f32[nb][1] = __int2float_rn(s_lo[nb][1]) * tile_scale;
+                    s_f32[nb][2] = __int2float_rn(s_hi[nb][0]) * tile_scale;
+                    s_f32[nb][3] = __int2float_rn(s_hi[nb][1]) * tile_scale;
+                }
 
                 if (check_bounds) {
                     const int gk0 = kv_start + nb * 8 + tid_in_grp * 2;
                     const int gk1 = gk0 + 1;
-                    if (gk0 >= S_kv || (CAUSAL && gk0 > gq0)) s_f32[nb][0] = -INFINITY;
-                    if (gk1 >= S_kv || (CAUSAL && gk1 > gq0)) s_f32[nb][1] = -INFINITY;
-                    if (gk0 >= S_kv || (CAUSAL && gk0 > gq1)) s_f32[nb][2] = -INFINITY;
-                    if (gk1 >= S_kv || (CAUSAL && gk1 > gq1)) s_f32[nb][3] = -INFINITY;
+                    if (gk0 >= S_kv || (CAUSAL && gk0 > gq0_c)) s_f32[nb][0] = -INFINITY;
+                    if (gk1 >= S_kv || (CAUSAL && gk1 > gq0_c)) s_f32[nb][1] = -INFINITY;
+                    if (gk0 >= S_kv || (CAUSAL && gk0 > gq1_c)) s_f32[nb][2] = -INFINITY;
+                    if (gk1 >= S_kv || (CAUSAL && gk1 > gq1_c)) s_f32[nb][3] = -INFINITY;
                 }
             }
 
@@ -884,6 +1299,7 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
 
         // 4. Prefetch K_int8[kt + 1] while accumulating O += P @ V on HMMA.1688.F32 + LDSM.trans
         uint4 next_k[S8_PASSES];
+        float next_sk = 0.0f;
         if (kt + 1 < num_kv_tiles) {
             const int next_kv_start = (kt + 1) * Bc;
             #pragma unroll
@@ -891,6 +1307,12 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
                 const int r = p * S8_ROWS_PER_PASS + s8_row_in_pass;
                 next_k[p] = __ldg(reinterpret_cast<const uint4*>(
                     k_head_s8 + static_cast<int64_t>(next_kv_start + r) * D + s8_col_bytes));
+            }
+            if constexpr (PER_TOKEN_SK) {
+                if (tid < Bc) {
+                    const int gk_next = next_kv_start + tid;
+                    next_sk = (gk_next < S_kv) ? __ldg(scale_k_head + gk_next) : 0.0f;
+                }
             }
         }
 
@@ -914,6 +1336,11 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
             for (int p = 0; p < S8_PASSES; ++p) {
                 const int r = p * S8_ROWS_PER_PASS + s8_row_in_pass;
                 *reinterpret_cast<uint4*>(smem_s8_b16 + swiz_b16_offset<D_B16>(r, s8_col_b16)) = next_k[p];
+            }
+            if constexpr (PER_TOKEN_SK) {
+                if (tid < Bc) {
+                    smem_sk[tid] = next_sk;
+                }
             }
             __syncthreads();
         }
@@ -939,6 +1366,552 @@ __global__ __launch_bounds__(128) void sm75_sage_attn_fwd_kernel(
     }
 }
 
+// ============================================================================
+// 6. GQA-Grouped Split-KV Decode Kernel + Online-Softmax LSE Combine Kernel
+// ============================================================================
+// Packs up to 16 (s_q, gqa_idx) query vectors sharing a single (b, h_kv) KV head
+// into one M=16 Tensor Core tile, quantizes Q per-row inline in shared memory,
+// splits each Bc=64 KV tile 4x16 across the 4 warps in the CTA, and splits the
+// KV sequence across `num_splits` CTAs to saturate all 72 Turing SMs at M=1..8
+// while reading K_int8 and V_fp16 from DRAM only ONCE across GQA heads!
+
+template <int D, bool Q_BF16, bool CAUSAL>
+__global__ __launch_bounds__(128) void sm75_sage_splitkv_decode_kernel(
+    const uint16_t* __restrict__ Q,
+    const int8_t* __restrict__ K_int8,
+    const float* __restrict__ scale_K,
+    const half* __restrict__ V_fp16,
+    const float* __restrict__ scale_V,
+    void* __restrict__ O,
+    float* __restrict__ O_partial,
+    float* __restrict__ LSE_partial,
+    OutType out_t,
+    int64_t stride_qb, int64_t stride_qh, int64_t stride_qs,
+    int H_q, int H_kv, int gqa_ratio,
+    int S_q, int S_kv, int max_seq_pad64,
+    int num_q_tiles, int num_splits, int causal_q_offset,
+    float sm_scale_log2e, bool aligned_q) {
+
+    constexpr int Bc = 64;
+    constexpr int BC_WARP = 16;
+    constexpr int N_BC_WARP = BC_WARP / 8;  // 2
+    constexpr int THREADS = 128;
+    constexpr int D_B16 = D / 2;
+    constexpr int K_STEPS = D / 16;
+    constexpr int D_TILES = D / 8;
+    constexpr int D_GROUPS = D / 32;
+
+    constexpr int S8_VECS_PER_ROW = D / 16;
+    constexpr int S8_ROWS_PER_PASS = THREADS / S8_VECS_PER_ROW;
+    constexpr int S8_PASSES = Bc / S8_ROWS_PER_PASS;
+
+    __shared__ alignas(16) half smem_buf[Bc * D];
+    __shared__ float smem_sk[Bc];
+    __shared__ float smem_sq[16];
+    __shared__ float smem_ml[4][16][2];
+    __shared__ float smem_row_m[16];
+    __shared__ float smem_row_inv_l_sv[16];
+
+    uint16_t* const smem_s8_b16 = reinterpret_cast<uint16_t*>(smem_buf);
+
+    const int linear_x = blockIdx.x;
+    const int q_tile = linear_x % num_q_tiles;
+    const int bh_kv = linear_x / num_q_tiles;
+    const int b = bh_kv / H_kv;
+    const int h_kv = bh_kv % H_kv;
+    const int split_id = blockIdx.y;
+
+    const int q_tile_start = q_tile * 16;
+    const int total_q_vecs = S_q * gqa_ratio;
+
+    const int max_q_local = min(q_tile_start + 15, total_q_vecs - 1);
+    const int max_qs = max_q_local / gqa_ratio;
+    const int max_valid_k = CAUSAL ? min(S_kv - 1, causal_q_offset + max_qs) : (S_kv - 1);
+    const int total_kv_tiles = (max_valid_k >= 0) ? ((max_valid_k + Bc) / Bc) : 0;
+
+    const int tiles_per_split = (total_kv_tiles + num_splits - 1) / num_splits;
+    const int kt_start = split_id * tiles_per_split;
+    const int kt_end = min(total_kv_tiles, kt_start + tiles_per_split);
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_grp = lane & 3;
+    const int sub_m = lane >> 3;
+    const int sub_k = lane & 7;
+
+    const int B_dim = gridDim.x / (H_kv * num_q_tiles);
+    if (kt_start >= kt_end) {
+        if (num_splits == 1) {
+            constexpr int PAIRS_PER_ROW = D / 2;
+            for (int idx = tid; idx < 16 * PAIRS_PER_ROW; idx += THREADS) {
+                const int r = idx / PAIRS_PER_ROW;
+                const int col0 = (idx % PAIRS_PER_ROW) * 2;
+                const int q_local = q_tile_start + r;
+                if (q_local < total_q_vecs) {
+                    const int qs = q_local / gqa_ratio;
+                    const int h_q = h_kv * gqa_ratio + (q_local % gqa_ratio);
+                    const int64_t off = ((static_cast<int64_t>(b) * H_q + h_q) * S_q + qs) * D + col0;
+                    store_attn_out_pair(O, out_t, off, 0.0f, 0.0f);
+                }
+            }
+        } else if (tid < 16) {
+            const int q_local = q_tile_start + tid;
+            if (q_local < total_q_vecs) {
+                const int qs = q_local / gqa_ratio;
+                const int h_q = h_kv * gqa_ratio + (q_local % gqa_ratio);
+                const int64_t lse_idx = ((static_cast<int64_t>(split_id) * B_dim + b) * H_q + h_q) * S_q + qs;
+                LSE_partial[lse_idx] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    // 1. Inline per-row symmetric INT8 quantization of up to 16 Q rows into swizzled smem
+    {
+        const int r_load = tid >> 3;   // 0..15
+        const int lane8 = tid & 7;     // 0..7
+        const int q_local = q_tile_start + r_load;
+        const bool valid_q = (q_local < total_q_vecs);
+
+        if constexpr (D == 64) {
+            float vf[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float amax = 0.0f;
+            if (valid_q) {
+                const int qs = q_local / gqa_ratio;
+                const int h_q = h_kv * gqa_ratio + (q_local % gqa_ratio);
+                const int col = lane8 * 8;
+                const uint16_t* q_ptr = Q + static_cast<int64_t>(b) * stride_qb +
+                                        static_cast<int64_t>(h_q) * stride_qh +
+                                        static_cast<int64_t>(qs) * stride_qs + col;
+                RawVec8U16 raw = load_strided_vec8_u16(q_ptr, aligned_q);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float val = bits16_to_f32<Q_BF16>(raw.u[i]);
+                    vf[i] = val;
+                    amax = fmaxf(amax, fabsf(val));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            if (lane8 == 0) {
+                smem_sq[r_load] = valid_q ? ((amax * (1.0f / 127.0f)) * sm_scale_log2e) : 0.0f;
+            }
+            const float inv_s = valid_q ? compute_s8_inv_scale(amax) : 0.0f;
+            const float eff_amax = valid_q ? amax : 0.0f;
+            uint2 packed = pack_f32x8_to_s8x8(vf, eff_amax, inv_s);
+            *reinterpret_cast<uint2*>(smem_s8_b16 + swiz_b16_offset<D_B16>(r_load, lane8 * 4)) = packed;
+        } else {
+            float vf0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float vf1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float amax = 0.0f;
+            if (valid_q) {
+                const int qs = q_local / gqa_ratio;
+                const int h_q = h_kv * gqa_ratio + (q_local % gqa_ratio);
+                const int col = lane8 * 16;
+                const uint16_t* q_ptr = Q + static_cast<int64_t>(b) * stride_qb +
+                                        static_cast<int64_t>(h_q) * stride_qh +
+                                        static_cast<int64_t>(qs) * stride_qs + col;
+                RawVec8U16 raw0 = load_strided_vec8_u16(q_ptr, aligned_q);
+                RawVec8U16 raw1 = load_strided_vec8_u16(q_ptr + 8, aligned_q);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float v0 = bits16_to_f32<Q_BF16>(raw0.u[i]);
+                    float v1 = bits16_to_f32<Q_BF16>(raw1.u[i]);
+                    vf0[i] = v0;
+                    vf1[i] = v1;
+                    amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+                }
+            }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            if (lane8 == 0) {
+                smem_sq[r_load] = valid_q ? ((amax * (1.0f / 127.0f)) * sm_scale_log2e) : 0.0f;
+            }
+            const float inv_s = valid_q ? compute_s8_inv_scale(amax) : 0.0f;
+            const float eff_amax = valid_q ? amax : 0.0f;
+            uint2 p0 = pack_f32x8_to_s8x8(vf0, eff_amax, inv_s);
+            uint2 p1 = pack_f32x8_to_s8x8(vf1, eff_amax, inv_s);
+            *reinterpret_cast<uint4*>(smem_s8_b16 + swiz_b16_offset<D_B16>(r_load, lane8 * 8)) =
+                make_uint4(p0.x, p0.y, p1.x, p1.y);
+        }
+    }
+    __syncthreads();
+
+    const int qr0 = group_id;      // 0..7
+    const int qr1 = group_id + 8;  // 8..15
+    uint32_t q_frag[K_STEPS][2];
+    #pragma unroll
+    for (int kd = 0; kd < K_STEPS; ++kd) {
+        ldmatrix_x2(q_frag[kd], smem_s8_b16 + swiz_b16_offset<D_B16>(lane & 15, kd * 8));
+    }
+    const float sq0 = smem_sq[qr0];
+    const float sq1 = smem_sq[qr1];
+    const int gq0_c = causal_q_offset + ((q_tile_start + qr0) / gqa_ratio);
+    const int gq1_c = causal_q_offset + ((q_tile_start + qr1) / gqa_ratio);
+    const int min_gq_c = causal_q_offset + (q_tile_start / gqa_ratio);
+    __syncthreads();
+
+    const int8_t* k_head_s8 = K_int8 + static_cast<int64_t>(bh_kv) * max_seq_pad64 * D;
+    const float* scale_k_head = scale_K + static_cast<int64_t>(bh_kv) * max_seq_pad64;
+    const half* v_head = V_fp16 + static_cast<int64_t>(bh_kv) * max_seq_pad64 * D;
+
+    const int s8_row_in_pass = tid / S8_VECS_PER_ROW;
+    const int s8_vec_in_row = tid % S8_VECS_PER_ROW;
+    const int s8_col_bytes = s8_vec_in_row * 16;
+    const int s8_col_b16 = s8_vec_in_row * 8;
+
+    // Prime first K_int8 + scale_K tile for this split
+    {
+        const int kv0_start = kt_start * Bc;
+        #pragma unroll
+        for (int p = 0; p < S8_PASSES; ++p) {
+            const int r = p * S8_ROWS_PER_PASS + s8_row_in_pass;
+            const uint4 kv0 = __ldg(reinterpret_cast<const uint4*>(
+                k_head_s8 + static_cast<int64_t>(kv0_start + r) * D + s8_col_bytes));
+            *reinterpret_cast<uint4*>(smem_s8_b16 + swiz_b16_offset<D_B16>(r, s8_col_b16)) = kv0;
+        }
+        if (tid < Bc) {
+            const int gk = kv0_start + tid;
+            smem_sk[tid] = (gk < S_kv) ? __ldg(scale_k_head + gk) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float m_row0 = -INFINITY;
+    float m_row1 = -INFINITY;
+    float l_row0 = 0.0f;
+    float l_row1 = 0.0f;
+
+    float o_acc[D_TILES][4];
+    #pragma unroll
+    for (int nd = 0; nd < D_TILES; ++nd) {
+        o_acc[nd][0] = 0.0f;
+        o_acc[nd][1] = 0.0f;
+        o_acc[nd][2] = 0.0f;
+        o_acc[nd][3] = 0.0f;
+    }
+
+    const int warp_kv_off = warp_id * BC_WARP;
+
+    for (int kt = kt_start; kt < kt_end; ++kt) {
+        const int kv_start = kt * Bc;
+        const int warp_kv_base = kv_start + warp_kv_off;
+
+        uint32_t p_frag[N_BC_WARP][2];
+        {
+            int32_t s_lo[N_BC_WARP][2];
+            int32_t s_hi[N_BC_WARP][2];
+
+            #pragma unroll
+            for (int kd = 0; kd < K_STEPS; ++kd) {
+                uint32_t k_frag[2];
+                ldmatrix_x2(k_frag, smem_s8_b16 + swiz_b16_offset<D_B16>(warp_kv_off + (lane & 15), kd * 8));
+                #pragma unroll
+                for (int nb = 0; nb < N_BC_WARP; ++nb) {
+                    if (kd == 0) {
+                        const int32_t zero_i[2] = {0, 0};
+                        mma_m8n8k16_s32(s_lo[nb], q_frag[0][0], k_frag[nb], zero_i);
+                        mma_m8n8k16_s32(s_hi[nb], q_frag[0][1], k_frag[nb], zero_i);
+                    } else {
+                        mma_m8n8k16_s32(s_lo[nb], q_frag[kd][0], k_frag[nb], s_lo[nb]);
+                        mma_m8n8k16_s32(s_hi[nb], q_frag[kd][1], k_frag[nb], s_hi[nb]);
+                    }
+                }
+            }
+
+            const bool check_bounds =
+                (CAUSAL && (warp_kv_base + (BC_WARP - 1) > min_gq_c)) ||
+                (warp_kv_base + BC_WARP > S_kv);
+
+            float s_f32[N_BC_WARP][4];
+            #pragma unroll
+            for (int nb = 0; nb < N_BC_WARP; ++nb) {
+                const int c_in_tile = warp_kv_off + nb * 8 + tid_in_grp * 2;
+                const float sk0 = smem_sk[c_in_tile];
+                const float sk1 = smem_sk[c_in_tile + 1];
+                s_f32[nb][0] = __int2float_rn(s_lo[nb][0]) * (sq0 * sk0);
+                s_f32[nb][1] = __int2float_rn(s_lo[nb][1]) * (sq0 * sk1);
+                s_f32[nb][2] = __int2float_rn(s_hi[nb][0]) * (sq1 * sk0);
+                s_f32[nb][3] = __int2float_rn(s_hi[nb][1]) * (sq1 * sk1);
+
+                if (check_bounds) {
+                    const int gk0 = kv_start + c_in_tile;
+                    const int gk1 = gk0 + 1;
+                    if (gk0 >= S_kv || (CAUSAL && gk0 > gq0_c)) s_f32[nb][0] = -INFINITY;
+                    if (gk1 >= S_kv || (CAUSAL && gk1 > gq0_c)) s_f32[nb][1] = -INFINITY;
+                    if (gk0 >= S_kv || (CAUSAL && gk0 > gq1_c)) s_f32[nb][2] = -INFINITY;
+                    if (gk1 >= S_kv || (CAUSAL && gk1 > gq1_c)) s_f32[nb][3] = -INFINITY;
+                }
+            }
+
+            float m_blk0 = -INFINITY;
+            float m_blk1 = -INFINITY;
+            #pragma unroll
+            for (int nb = 0; nb < N_BC_WARP; ++nb) {
+                m_blk0 = fmaxf(m_blk0, fmaxf(s_f32[nb][0], s_f32[nb][1]));
+                m_blk1 = fmaxf(m_blk1, fmaxf(s_f32[nb][2], s_f32[nb][3]));
+            }
+            m_blk0 = fmaxf(m_blk0, __shfl_xor_sync(0xffffffffu, m_blk0, 1));
+            m_blk0 = fmaxf(m_blk0, __shfl_xor_sync(0xffffffffu, m_blk0, 2));
+            m_blk1 = fmaxf(m_blk1, __shfl_xor_sync(0xffffffffu, m_blk1, 1));
+            m_blk1 = fmaxf(m_blk1, __shfl_xor_sync(0xffffffffu, m_blk1, 2));
+
+            const float m_new0 = fmaxf(m_row0, m_blk0);
+            const float m_new1 = fmaxf(m_row1, m_blk1);
+            const float alpha0 = (m_row0 == -INFINITY) ? 0.0f : exp2f(m_row0 - m_new0);
+            const float alpha1 = (m_row1 == -INFINITY) ? 0.0f : exp2f(m_row1 - m_new1);
+            m_row0 = m_new0;
+            m_row1 = m_new1;
+
+            #pragma unroll
+            for (int nd = 0; nd < D_TILES; ++nd) {
+                o_acc[nd][0] *= alpha0;
+                o_acc[nd][1] *= alpha0;
+                o_acc[nd][2] *= alpha1;
+                o_acc[nd][3] *= alpha1;
+            }
+
+            float l_blk0 = 0.0f;
+            float l_blk1 = 0.0f;
+            #pragma unroll
+            for (int nb = 0; nb < N_BC_WARP; ++nb) {
+                const float p0 = (s_f32[nb][0] == -INFINITY || m_new0 == -INFINITY) ? 0.0f : exp2f(s_f32[nb][0] - m_new0);
+                const float p1 = (s_f32[nb][1] == -INFINITY || m_new0 == -INFINITY) ? 0.0f : exp2f(s_f32[nb][1] - m_new0);
+                const float p2 = (s_f32[nb][2] == -INFINITY || m_new1 == -INFINITY) ? 0.0f : exp2f(s_f32[nb][2] - m_new1);
+                const float p3 = (s_f32[nb][3] == -INFINITY || m_new1 == -INFINITY) ? 0.0f : exp2f(s_f32[nb][3] - m_new1);
+                l_blk0 += (p0 + p1);
+                l_blk1 += (p2 + p3);
+                __half2 h0 = __floats2half2_rn(p0, p1);
+                __half2 h1 = __floats2half2_rn(p2, p3);
+                p_frag[nb][0] = *reinterpret_cast<uint32_t*>(&h0);
+                p_frag[nb][1] = *reinterpret_cast<uint32_t*>(&h1);
+            }
+            l_blk0 += __shfl_xor_sync(0xffffffffu, l_blk0, 1);
+            l_blk0 += __shfl_xor_sync(0xffffffffu, l_blk0, 2);
+            l_blk1 += __shfl_xor_sync(0xffffffffu, l_blk1, 1);
+            l_blk1 += __shfl_xor_sync(0xffffffffu, l_blk1, 2);
+            l_row0 = fmaf(l_row0, alpha0, l_blk0);
+            l_row1 = fmaf(l_row1, alpha1, l_blk1);
+        }
+
+        // Load V_fp16 [64, D] into swizzled shared memory
+        __syncthreads();
+        load_v_fp16_tile_to_smem<D, true>(v_head, D, kv_start, S_kv, smem_buf, true);
+        __syncthreads();
+
+        // Prefetch next K_int8 + scale_K behind HMMA.1688.F32
+        uint4 next_k[S8_PASSES];
+        float next_sk = 0.0f;
+        if (kt + 1 < kt_end) {
+            const int next_kv_start = (kt + 1) * Bc;
+            #pragma unroll
+            for (int p = 0; p < S8_PASSES; ++p) {
+                const int r = p * S8_ROWS_PER_PASS + s8_row_in_pass;
+                next_k[p] = __ldg(reinterpret_cast<const uint4*>(
+                    k_head_s8 + static_cast<int64_t>(next_kv_start + r) * D + s8_col_bytes));
+            }
+            if (tid < Bc) {
+                const int gk_next = next_kv_start + tid;
+                next_sk = (gk_next < S_kv) ? __ldg(scale_k_head + gk_next) : 0.0f;
+            }
+        }
+
+        #pragma unroll
+        for (int nb = 0; nb < N_BC_WARP; ++nb) {
+            #pragma unroll
+            for (int dg = 0; dg < D_GROUPS; ++dg) {
+                uint32_t v_frag[4];
+                ldmatrix_x4_trans(
+                    v_frag,
+                    smem_buf + swiz_hd_offset<D>(warp_kv_off + nb * 8 + sub_k, dg * 32 + sub_m * 8));
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int nd = dg * 4 + ni;
+                    mma_m16n8k8_f32(o_acc[nd], p_frag[nb][0], p_frag[nb][1], v_frag[ni], o_acc[nd]);
+                }
+            }
+        }
+
+        if (kt + 1 < kt_end) {
+            __syncthreads();
+            #pragma unroll
+            for (int p = 0; p < S8_PASSES; ++p) {
+                const int r = p * S8_ROWS_PER_PASS + s8_row_in_pass;
+                *reinterpret_cast<uint4*>(smem_s8_b16 + swiz_b16_offset<D_B16>(r, s8_col_b16)) = next_k[p];
+            }
+            if (tid < Bc) {
+                smem_sk[tid] = next_sk;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Intra-CTA cross-warp online-softmax reduction across the 4 warps
+    if (tid_in_grp == 0) {
+        smem_ml[warp_id][qr0][0] = m_row0;
+        smem_ml[warp_id][qr0][1] = l_row0;
+        smem_ml[warp_id][qr1][0] = m_row1;
+        smem_ml[warp_id][qr1][1] = l_row1;
+    }
+    __syncthreads();
+
+    const float sv_head = __ldg(scale_V + bh_kv);
+    if (tid < 16) {
+        const int r = tid;
+        float m_c = fmaxf(
+            fmaxf(smem_ml[0][r][0], smem_ml[1][r][0]),
+            fmaxf(smem_ml[2][r][0], smem_ml[3][r][0]));
+        float l_c = 0.0f;
+        if (m_c != -INFINITY) {
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float mw = smem_ml[w][r][0];
+                if (mw != -INFINITY) {
+                    l_c = fmaf(smem_ml[w][r][1], exp2f(mw - m_c), l_c);
+                }
+            }
+        }
+        smem_row_m[r] = m_c;
+        smem_row_inv_l_sv[r] = (l_c > 0.0f) ? (sv_head / l_c) : 0.0f;
+
+        if (num_splits > 1) {
+            const int q_local = q_tile_start + r;
+            if (q_local < total_q_vecs) {
+                const int qs = q_local / gqa_ratio;
+                const int h_q = h_kv * gqa_ratio + (q_local % gqa_ratio);
+                const int64_t lse_idx = ((static_cast<int64_t>(split_id) * B_dim + b) * H_q + h_q) * S_q + qs;
+                LSE_partial[lse_idx] = (l_c > 0.0f && m_c != -INFINITY) ? (m_c + log2f(l_c)) : -INFINITY;
+            }
+        }
+    }
+    __syncthreads();
+
+    const float m_c0 = smem_row_m[qr0];
+    const float m_c1 = smem_row_m[qr1];
+    const float w0 = (m_row0 != -INFINITY && m_c0 != -INFINITY)
+        ? (exp2f(m_row0 - m_c0) * smem_row_inv_l_sv[qr0])
+        : 0.0f;
+    const float w1 = (m_row1 != -INFINITY && m_c1 != -INFINITY)
+        ? (exp2f(m_row1 - m_c1) * smem_row_inv_l_sv[qr1])
+        : 0.0f;
+
+    float* const smem_red = reinterpret_cast<float*>(smem_buf);
+    constexpr int HALF_D = D / 2;
+    constexpr int HALF_TILES = D_TILES / 2;
+    constexpr int PAIRS_PER_HALF = HALF_D / 2;
+    constexpr int TOTAL_HALF_PAIRS = 16 * PAIRS_PER_HALF;
+
+    #pragma unroll
+    for (int hd = 0; hd < 2; ++hd) {
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < HALF_TILES; ++i) {
+            const int nd = hd * HALF_TILES + i;
+            const int c_local = i * 8 + tid_in_grp * 2;
+            *reinterpret_cast<float2*>(smem_red + (warp_id * 16 + qr0) * HALF_D + c_local) =
+                make_float2(o_acc[nd][0] * w0, o_acc[nd][1] * w0);
+            *reinterpret_cast<float2*>(smem_red + (warp_id * 16 + qr1) * HALF_D + c_local) =
+                make_float2(o_acc[nd][2] * w1, o_acc[nd][3] * w1);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int idx = tid; idx < TOTAL_HALF_PAIRS; idx += THREADS) {
+            const int r = idx / PAIRS_PER_HALF;
+            const int c_local = (idx % PAIRS_PER_HALF) * 2;
+            const int q_local = q_tile_start + r;
+            if (q_local < total_q_vecs) {
+                const float2 s0 = *reinterpret_cast<const float2*>(smem_red + (0 * 16 + r) * HALF_D + c_local);
+                const float2 s1 = *reinterpret_cast<const float2*>(smem_red + (1 * 16 + r) * HALF_D + c_local);
+                const float2 s2 = *reinterpret_cast<const float2*>(smem_red + (2 * 16 + r) * HALF_D + c_local);
+                const float2 s3 = *reinterpret_cast<const float2*>(smem_red + (3 * 16 + r) * HALF_D + c_local);
+                const float v0 = (s0.x + s1.x) + (s2.x + s3.x);
+                const float v1 = (s0.y + s1.y) + (s2.y + s3.y);
+                const int qs = q_local / gqa_ratio;
+                const int h_q = h_kv * gqa_ratio + (q_local % gqa_ratio);
+                const int out_col = hd * HALF_D + c_local;
+                if (num_splits == 1) {
+                    const int64_t off = ((static_cast<int64_t>(b) * H_q + h_q) * S_q + qs) * D + out_col;
+                    store_attn_out_pair(O, out_t, off, v0, v1);
+                } else {
+                    const int64_t off =
+                        (((static_cast<int64_t>(split_id) * B_dim + b) * H_q + h_q) * S_q + qs) * D + out_col;
+                    *reinterpret_cast<float2*>(O_partial + off) = make_float2(v0, v1);
+                }
+            }
+        }
+    }
+}
+
+template <int D>
+__global__ __launch_bounds__((D == 128) ? 64 : 32) void sm75_sage_splitkv_combine_kernel(
+    const float* __restrict__ O_partial,
+    const float* __restrict__ LSE_partial,
+    void* __restrict__ O,
+    OutType out_t,
+    int64_t total_q_rows,
+    int num_splits) {
+
+    constexpr int THREADS = D / 2;
+    __shared__ float smem_w[32];
+    __shared__ float smem_inv_sum;
+
+    const int64_t row_idx = blockIdx.x;
+    if (row_idx >= total_q_rows) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int col0 = tid * 2;
+
+    if (tid < 32) {
+        float lse = (tid < num_splits)
+            ? __ldg(LSE_partial + static_cast<int64_t>(tid) * total_q_rows + row_idx)
+            : -INFINITY;
+        float lse_max = lse;
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            lse_max = fmaxf(lse_max, __shfl_xor_sync(0xffffffffu, lse_max, mask));
+        }
+        float w = (lse != -INFINITY && lse_max != -INFINITY) ? exp2f(lse - lse_max) : 0.0f;
+        smem_w[tid] = w;
+        float w_sum = w;
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            w_sum += __shfl_xor_sync(0xffffffffu, w_sum, mask);
+        }
+        if (tid == 0) {
+            smem_inv_sum = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+        }
+    }
+    if constexpr (THREADS > 32) {
+        __syncthreads();
+    } else {
+        __syncwarp();
+    }
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    const float inv_sum = smem_inv_sum;
+    if (inv_sum > 0.0f) {
+        for (int s = 0; s < num_splits; ++s) {
+            const float ws = smem_w[s];
+            if (ws > 0.0f) {
+                const float2 ov = __ldg(reinterpret_cast<const float2*>(
+                    O_partial + (static_cast<int64_t>(s) * total_q_rows + row_idx) * D + col0));
+                acc0 = fmaf(ov.x, ws, acc0);
+                acc1 = fmaf(ov.y, ws, acc1);
+            }
+        }
+        acc0 *= inv_sum;
+        acc1 *= inv_sum;
+    }
+    store_attn_out_pair(O, out_t, row_idx * D + col0, acc0, acc1);
+}
+
 void check_sm75_device() {
     cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
     TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5),
@@ -957,6 +1930,100 @@ int choose_seq_splits(int bh, int seq_len) {
     const int max_by_seq = (seq_len + 63) / 64;
     const int target_splits = std::max(1, 288 / std::max(1, bh));
     return std::min(32, std::min(max_by_seq, target_splits));
+}
+
+int choose_decode_kv_splits(int head_dim, int64_t base_ctas, int total_kv_tiles, int64_t num_splits_override) {
+    if (total_kv_tiles <= 1) {
+        return 1;
+    }
+    if (num_splits_override >= 1) {
+        int req = static_cast<int>(std::min<int64_t>(32, num_splits_override));
+        int tiles_per = (total_kv_tiles + req - 1) / req;
+        return (total_kv_tiles + tiles_per - 1) / tiles_per;
+    }
+    // At D=128, 64 CTAs (M=8, H_kv=8) already reaches ~88% of peak GDDR6 bandwidth in 1 wave without combine overhead
+    if (head_dim == 128 && base_ctas >= 64) {
+        return 1;
+    }
+    const int target_ctas = (head_dim == 128) ? 144 : 216;
+    if (base_ctas >= target_ctas) {
+        return 1;
+    }
+    const int min_tiles_per_split = (base_ctas <= 16 && total_kv_tiles < 32) ? 1 : 2;
+    const int max_by_tiles = std::max(1, total_kv_tiles / min_tiles_per_split);
+    const int target_raw = static_cast<int>((target_ctas + base_ctas - 1) / std::max<int64_t>(1, base_ctas));
+    const int raw_splits = std::min(32, std::min(max_by_tiles, std::max(1, target_raw)));
+    const int tiles_per_split = (total_kv_tiles + raw_splits - 1) / raw_splits;
+    return (total_kv_tiles + tiles_per_split - 1) / tiles_per_split;
+}
+
+void compute_k_mean_into(
+    const torch::Tensor& k,
+    torch::Tensor& mean_k,
+    cudaStream_t stream) {
+    const int B = static_cast<int>(k.size(0));
+    const int H_kv = static_cast<int>(k.size(1));
+    const int S_kv = static_cast<int>(k.size(2));
+    const int D = static_cast<int>(k.size(3));
+    const int BH_kv = B * H_kv;
+    const uint16_t* k_ptr = static_cast<const uint16_t*>(k.data_ptr());
+    const bool aligned_k = is_aligned_bhsd_u16(k_ptr, k.stride(0), k.stride(1), k.stride(2));
+    const bool is_bf16 = (k.scalar_type() == at::kBFloat16);
+
+    const int splits = choose_seq_splits(BH_kv, S_kv);
+    const float inv_s_kv = 1.0f / static_cast<float>(S_kv);
+    if (splits == 1) {
+        dim3 grid_m(BH_kv, 1);
+        if (D == 64) {
+            if (is_bf16) {
+                sage_k_channel_mean_partial_kernel<64, true><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, 1, inv_s_kv, aligned_k);
+            } else {
+                sage_k_channel_mean_partial_kernel<64, false><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, 1, inv_s_kv, aligned_k);
+            }
+        } else {
+            if (is_bf16) {
+                sage_k_channel_mean_partial_kernel<128, true><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, 1, inv_s_kv, aligned_k);
+            } else {
+                sage_k_channel_mean_partial_kernel<128, false><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, 1, inv_s_kv, aligned_k);
+            }
+        }
+    } else {
+        auto partial = torch::empty({BH_kv, splits, D}, k.options().dtype(at::kFloat));
+        dim3 grid_m(BH_kv, splits);
+        if (D == 64) {
+            if (is_bf16) {
+                sage_k_channel_mean_partial_kernel<64, true><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, splits, 1.0f, aligned_k);
+            } else {
+                sage_k_channel_mean_partial_kernel<64, false><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, splits, 1.0f, aligned_k);
+            }
+            sage_k_channel_mean_reduce_kernel<64><<<BH_kv, 64, 0, stream>>>(
+                partial.data_ptr<float>(), mean_k.data_ptr<float>(), splits, inv_s_kv);
+        } else {
+            if (is_bf16) {
+                sage_k_channel_mean_partial_kernel<128, true><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, splits, 1.0f, aligned_k);
+            } else {
+                sage_k_channel_mean_partial_kernel<128, false><<<grid_m, 256, 0, stream>>>(
+                    k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
+                    H_kv, S_kv, splits, 1.0f, aligned_k);
+            }
+            sage_k_channel_mean_reduce_kernel<128><<<BH_kv, 128, 0, stream>>>(
+                partial.data_ptr<float>(), mean_k.data_ptr<float>(), splits, inv_s_kv);
+        }
+    }
 }
 
 std::tuple<torch::Tensor, torch::Tensor> quant_q_impl(
@@ -1019,60 +2086,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> quant_k_impl(
     if (smooth_k) {
         mean_k = torch::empty({B, H_kv, D}, k.options().dtype(at::kFloat));
         mean_k_ptr = mean_k.data_ptr<float>();
-        const int splits = choose_seq_splits(BH_kv, S_kv);
-        const float inv_s_kv = 1.0f / static_cast<float>(S_kv);
-        if (splits == 1) {
-            dim3 grid_m(BH_kv, 1);
-            if (D == 64) {
-                if (is_bf16) {
-                    sage_k_channel_mean_partial_kernel<64, true><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, 1, inv_s_kv, aligned_k);
-                } else {
-                    sage_k_channel_mean_partial_kernel<64, false><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, 1, inv_s_kv, aligned_k);
-                }
-            } else {
-                if (is_bf16) {
-                    sage_k_channel_mean_partial_kernel<128, true><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, 1, inv_s_kv, aligned_k);
-                } else {
-                    sage_k_channel_mean_partial_kernel<128, false><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, mean_k.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, 1, inv_s_kv, aligned_k);
-                }
-            }
-        } else {
-            auto partial = torch::empty({BH_kv, splits, D}, k.options().dtype(at::kFloat));
-            dim3 grid_m(BH_kv, splits);
-            if (D == 64) {
-                if (is_bf16) {
-                    sage_k_channel_mean_partial_kernel<64, true><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, splits, 1.0f, aligned_k);
-                } else {
-                    sage_k_channel_mean_partial_kernel<64, false><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, splits, 1.0f, aligned_k);
-                }
-                sage_k_channel_mean_reduce_kernel<64><<<BH_kv, 64, 0, stream>>>(
-                    partial.data_ptr<float>(), mean_k.data_ptr<float>(), splits, inv_s_kv);
-            } else {
-                if (is_bf16) {
-                    sage_k_channel_mean_partial_kernel<128, true><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, splits, 1.0f, aligned_k);
-                } else {
-                    sage_k_channel_mean_partial_kernel<128, false><<<grid_m, 256, 0, stream>>>(
-                        k_ptr, partial.data_ptr<float>(), k.stride(0), k.stride(1), k.stride(2),
-                        H_kv, S_kv, splits, 1.0f, aligned_k);
-                }
-                sage_k_channel_mean_reduce_kernel<128><<<BH_kv, 128, 0, stream>>>(
-                    partial.data_ptr<float>(), mean_k.data_ptr<float>(), splits, inv_s_kv);
-            }
-        }
+        compute_k_mean_into(k, mean_k, stream);
     } else {
         mean_k = torch::empty({0}, k.options().dtype(at::kFloat));
     }
@@ -1144,6 +2158,387 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> sage_quant_k_int8(
     auto res = quant_k_impl(k, smooth_k, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return res;
+}
+
+void sm75_sage_kv_cache_update(
+    const torch::Tensor& k_new,
+    const torch::Tensor& v_new,
+    torch::Tensor& k_int8,
+    torch::Tensor& scale_k,
+    torch::Tensor& v_fp16,
+    torch::Tensor& scale_v,
+    torch::Tensor& shift_v,
+    torch::Tensor& mean_k,
+    int64_t pos,
+    int64_t existing_seq_len,
+    bool smooth_k,
+    bool compute_mean_k) {
+
+    TORCH_CHECK(k_new.is_cuda() && v_new.is_cuda(), "k_new and v_new must be CUDA tensors");
+    TORCH_CHECK(k_new.device() == v_new.device() && k_new.device() == k_int8.device(),
+                "all KV cache tensors must reside on the same CUDA device");
+    TORCH_CHECK(k_new.scalar_type() == at::kBFloat16 || k_new.scalar_type() == at::kHalf,
+                "k_new must be torch.bfloat16 or torch.float16");
+    TORCH_CHECK(v_new.scalar_type() == at::kBFloat16 || v_new.scalar_type() == at::kHalf,
+                "v_new must be torch.bfloat16 or torch.float16");
+    TORCH_CHECK(k_new.dim() == 4 && v_new.dim() == 4 && k_new.stride(3) == 1 && v_new.stride(3) == 1,
+                "k_new and v_new must be 4D [B, H_kv, S_new, D] with stride(-1) == 1");
+    TORCH_CHECK(k_int8.is_contiguous() && scale_k.is_contiguous() &&
+                v_fp16.is_contiguous() && scale_v.is_contiguous() && shift_v.is_contiguous(),
+                "SageKVCache storage buffers must be contiguous");
+
+    const int64_t B = k_new.size(0);
+    const int64_t H_kv = k_new.size(1);
+    const int64_t S_new = k_new.size(2);
+    const int64_t D = k_new.size(3);
+    const int64_t max_seq_pad64 = k_int8.size(2);
+
+    TORCH_CHECK(v_new.size(0) == B && v_new.size(1) == H_kv && v_new.size(2) == S_new && v_new.size(3) == D,
+                "k_new and v_new shape mismatch");
+    TORCH_CHECK(D == 64 || D == 128, "head_dim D must be 64 or 128");
+    TORCH_CHECK(B >= 1 && H_kv >= 1 && S_new >= 1, "B, H_kv, S_new must be >= 1");
+    TORCH_CHECK(pos >= 0 && pos + S_new <= max_seq_pad64, "KV cache write position out of capacity bounds");
+    TORCH_CHECK(k_int8.size(0) == B && k_int8.size(1) == H_kv && k_int8.size(3) == D, "k_int8 shape mismatch");
+    TORCH_CHECK(scale_k.size(0) == B && scale_k.size(1) == H_kv && scale_k.size(2) == max_seq_pad64,
+                "scale_k shape mismatch");
+    TORCH_CHECK(v_fp16.size(0) == B && v_fp16.size(1) == H_kv && v_fp16.size(2) == max_seq_pad64 && v_fp16.size(3) == D,
+                "v_fp16 shape mismatch");
+
+    if (smooth_k) {
+        TORCH_CHECK(mean_k.is_contiguous() && mean_k.numel() == B * H_kv * D,
+                    "mean_k must be contiguous [B, H_kv, D] float32 when smooth_k=True");
+    }
+
+    c10::cuda::CUDAGuard device_guard(k_new.device());
+    check_sm75_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const uint16_t* k_ptr = static_cast<const uint16_t*>(k_new.data_ptr());
+    const uint16_t* v_ptr = static_cast<const uint16_t*>(v_new.data_ptr());
+    const bool aligned_k = is_aligned_bhsd_u16(k_ptr, k_new.stride(0), k_new.stride(1), k_new.stride(2));
+    const bool aligned_v = is_aligned_bhsd_u16(v_ptr, v_new.stride(0), v_new.stride(1), v_new.stride(2));
+    const bool k_bf16 = (k_new.scalar_type() == at::kBFloat16);
+    const bool v_bf16 = (v_new.scalar_type() == at::kBFloat16);
+    const float* mean_k_ptr = smooth_k ? mean_k.data_ptr<float>() : nullptr;
+    const int BH_kv = static_cast<int>(B * H_kv);
+
+    if (smooth_k && compute_mean_k) {
+        compute_k_mean_into(k_new, mean_k, stream);
+    }
+
+    // Ultra-fast single-launch fused path for S_new == 1 decode tokens!
+    if (S_new == 1) {
+        #define LAUNCH_APPEND_ONE(HD, KBF, VBF, SMK) \
+            sage_kv_cache_append_one_kernel<HD, KBF, VBF, SMK><<<BH_kv, 128, 0, stream>>>( \
+                k_ptr, v_ptr, mean_k_ptr, \
+                k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(), \
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()), \
+                scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(), \
+                k_new.stride(0), k_new.stride(1), v_new.stride(0), v_new.stride(1), \
+                static_cast<int>(H_kv), static_cast<int>(max_seq_pad64), \
+                static_cast<int>(pos), static_cast<int>(existing_seq_len), \
+                aligned_k, aligned_v)
+
+        auto dispatch_smk = [&]<int HD, bool KBF, bool VBF>() {
+            if (smooth_k) { LAUNCH_APPEND_ONE(HD, KBF, VBF, true); }
+            else { LAUNCH_APPEND_ONE(HD, KBF, VBF, false); }
+        };
+        auto dispatch_vbf = [&]<int HD, bool KBF>() {
+            if (v_bf16) { dispatch_smk.template operator()<HD, KBF, true>(); }
+            else { dispatch_smk.template operator()<HD, KBF, false>(); }
+        };
+        auto dispatch_kbf = [&]<int HD>() {
+            if (k_bf16) { dispatch_vbf.template operator()<HD, true>(); }
+            else { dispatch_vbf.template operator()<HD, false>(); }
+        };
+        if (D == 64) { dispatch_kbf.template operator()<64>(); }
+        else { dispatch_kbf.template operator()<128>(); }
+        #undef LAUNCH_APPEND_ONE
+
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+
+    // Multi-token prefill / chunk update path
+    const int k_blks_per_head = static_cast<int>((S_new + 15) / 16);
+    const int total_k_blks = BH_kv * k_blks_per_head;
+    const int k_threads = (D == 128) ? 256 : 128;
+
+    #define LAUNCH_QUANT_K_CHUNK(HD, KBF, SMK) \
+        sage_kv_cache_quant_k_chunk_kernel<HD, KBF, SMK><<<total_k_blks, k_threads, 0, stream>>>( \
+            k_ptr, mean_k_ptr, k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(), \
+            k_new.stride(0), k_new.stride(1), k_new.stride(2), \
+            static_cast<int>(H_kv), static_cast<int>(S_new), static_cast<int>(max_seq_pad64), \
+            static_cast<int>(pos), k_blks_per_head, aligned_k)
+
+    if (D == 64) {
+        if (k_bf16) {
+            if (smooth_k) { LAUNCH_QUANT_K_CHUNK(64, true, true); }
+            else { LAUNCH_QUANT_K_CHUNK(64, true, false); }
+        } else {
+            if (smooth_k) { LAUNCH_QUANT_K_CHUNK(64, false, true); }
+            else { LAUNCH_QUANT_K_CHUNK(64, false, false); }
+        }
+    } else {
+        if (k_bf16) {
+            if (smooth_k) { LAUNCH_QUANT_K_CHUNK(128, true, true); }
+            else { LAUNCH_QUANT_K_CHUNK(128, true, false); }
+        } else {
+            if (smooth_k) { LAUNCH_QUANT_K_CHUNK(128, false, true); }
+            else { LAUNCH_QUANT_K_CHUNK(128, false, false); }
+        }
+    }
+    #undef LAUNCH_QUANT_K_CHUNK
+
+    if (v_bf16) {
+        auto chunk_max_u32 = torch::zeros({BH_kv}, v_new.options().dtype(at::kUInt32));
+        const int splits = choose_seq_splits(BH_kv, static_cast<int>(S_new));
+        dim3 grid_vmax(BH_kv, splits);
+        if (D == 64) {
+            sage_v_head_max_bf16_kernel<64><<<grid_vmax, 256, 0, stream>>>(
+                v_ptr, chunk_max_u32.data_ptr<uint32_t>(),
+                v_new.stride(0), v_new.stride(1), v_new.stride(2),
+                static_cast<int>(H_kv), static_cast<int>(S_new), splits, aligned_v);
+            sage_kv_cache_update_v_scale_and_rescale_kernel<64><<<BH_kv, 256, 0, stream>>>(
+                chunk_max_u32.data_ptr<uint32_t>(),
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+                scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(),
+                static_cast<int>(max_seq_pad64), static_cast<int>(pos),
+                static_cast<int>(S_new), static_cast<int>(existing_seq_len));
+        } else {
+            sage_v_head_max_bf16_kernel<128><<<grid_vmax, 256, 0, stream>>>(
+                v_ptr, chunk_max_u32.data_ptr<uint32_t>(),
+                v_new.stride(0), v_new.stride(1), v_new.stride(2),
+                static_cast<int>(H_kv), static_cast<int>(S_new), splits, aligned_v);
+            sage_kv_cache_update_v_scale_and_rescale_kernel<128><<<BH_kv, 256, 0, stream>>>(
+                chunk_max_u32.data_ptr<uint32_t>(),
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+                scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(),
+                static_cast<int>(max_seq_pad64), static_cast<int>(pos),
+                static_cast<int>(S_new), static_cast<int>(existing_seq_len));
+        }
+    }
+
+    const int rows_per_v_cta = 256 / (static_cast<int>(D) / 8);
+    const int v_blks_per_head = (static_cast<int>(S_new) + rows_per_v_cta - 1) / rows_per_v_cta;
+    const int total_v_blks = BH_kv * v_blks_per_head;
+    if (D == 64) {
+        if (v_bf16) {
+            sage_kv_cache_pack_v_chunk_kernel<64, true><<<total_v_blks, 256, 0, stream>>>(
+                v_ptr, shift_v.data_ptr<int32_t>(), scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(),
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+                v_new.stride(0), v_new.stride(1), v_new.stride(2),
+                static_cast<int>(H_kv), static_cast<int>(S_new), static_cast<int>(max_seq_pad64),
+                static_cast<int>(pos), v_blks_per_head, aligned_v);
+        } else {
+            sage_kv_cache_pack_v_chunk_kernel<64, false><<<total_v_blks, 256, 0, stream>>>(
+                v_ptr, shift_v.data_ptr<int32_t>(), scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(),
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+                v_new.stride(0), v_new.stride(1), v_new.stride(2),
+                static_cast<int>(H_kv), static_cast<int>(S_new), static_cast<int>(max_seq_pad64),
+                static_cast<int>(pos), v_blks_per_head, aligned_v);
+        }
+    } else {
+        if (v_bf16) {
+            sage_kv_cache_pack_v_chunk_kernel<128, true><<<total_v_blks, 256, 0, stream>>>(
+                v_ptr, shift_v.data_ptr<int32_t>(), scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(),
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+                v_new.stride(0), v_new.stride(1), v_new.stride(2),
+                static_cast<int>(H_kv), static_cast<int>(S_new), static_cast<int>(max_seq_pad64),
+                static_cast<int>(pos), v_blks_per_head, aligned_v);
+        } else {
+            sage_kv_cache_pack_v_chunk_kernel<128, false><<<total_v_blks, 256, 0, stream>>>(
+                v_ptr, shift_v.data_ptr<int32_t>(), scale_v.data_ptr<float>(), shift_v.data_ptr<int32_t>(),
+                reinterpret_cast<half*>(v_fp16.data_ptr<at::Half>()),
+                v_new.stride(0), v_new.stride(1), v_new.stride(2),
+                static_cast<int>(H_kv), static_cast<int>(S_new), static_cast<int>(max_seq_pad64),
+                static_cast<int>(pos), v_blks_per_head, aligned_v);
+        }
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor sm75_sage_attn_kvcache_fwd(
+    const torch::Tensor& q,
+    const torch::Tensor& k_int8,
+    const torch::Tensor& scale_k,
+    const torch::Tensor& v_fp16,
+    const torch::Tensor& scale_v,
+    int64_t seq_len_kv,
+    bool is_causal,
+    int64_t causal_q_offset,
+    double softmax_scale,
+    int64_t out_dtype_code,
+    int64_t num_splits_override) {
+
+    TORCH_CHECK(q.is_cuda() && k_int8.is_cuda() && scale_k.is_cuda() && v_fp16.is_cuda() && scale_v.is_cuda(),
+                "Q and SageKVCache tensors must be CUDA tensors");
+    TORCH_CHECK(q.scalar_type() == at::kBFloat16 || q.scalar_type() == at::kHalf,
+                "Q must have dtype torch.bfloat16 or torch.float16");
+    TORCH_CHECK(q.dim() == 4 && q.stride(3) == 1, "Q must be 4D [B, H_q, S_q, D] with stride(-1) == 1");
+    TORCH_CHECK(k_int8.is_contiguous() && scale_k.is_contiguous() && v_fp16.is_contiguous() && scale_v.is_contiguous(),
+                "SageKVCache buffers must be contiguous");
+
+    const int64_t B = q.size(0);
+    const int64_t H_q = q.size(1);
+    const int64_t S_q = q.size(2);
+    const int64_t D = q.size(3);
+    const int64_t H_kv = k_int8.size(1);
+    const int64_t max_seq_pad64 = k_int8.size(2);
+
+    TORCH_CHECK(D == 64 || D == 128, "head_dim D must be 64 or 128");
+    TORCH_CHECK(H_kv >= 1 && (H_q % H_kv == 0), "H_q must be an integer multiple of H_kv");
+    TORCH_CHECK(B >= 1 && S_q >= 1 && seq_len_kv >= 1 && seq_len_kv <= max_seq_pad64,
+                "Invalid B, S_q, or seq_len_kv against cache capacity");
+    TORCH_CHECK(k_int8.size(0) == B && k_int8.size(3) == D, "k_int8 shape mismatch");
+    TORCH_CHECK(out_dtype_code >= 0 && out_dtype_code <= 2, "Invalid out_dtype_code");
+
+    c10::cuda::CUDAGuard device_guard(q.device());
+    check_sm75_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    at::ScalarType out_st = (out_dtype_code == 0)
+        ? at::kHalf
+        : ((out_dtype_code == 1) ? at::kBFloat16 : at::kFloat);
+    auto out = torch::empty({B, H_q, S_q, D}, q.options().dtype(out_st));
+    const OutType out_t = static_cast<OutType>(out_dtype_code);
+
+    constexpr double LOG2E_D = 1.44269504088896340736;
+    const float sm_scale_log2e = static_cast<float>(softmax_scale * LOG2E_D);
+    const int gqa_ratio = static_cast<int>(H_q / H_kv);
+    const int64_t total_q_vecs = S_q * gqa_ratio;
+
+    // Decode & small-chunk route: GQA-grouped Split-KV with inline per-row Q quantization
+    if (S_q <= 16 || total_q_vecs <= 64) {
+        const int num_q_tiles = static_cast<int>((total_q_vecs + 15) / 16);
+        const int64_t base_ctas = B * H_kv * num_q_tiles;
+        TORCH_CHECK(base_ctas <= 2147483647LL, "Split-KV base_ctas exceeds CUDA maxGridSize.x");
+
+        const int total_kv_tiles = static_cast<int>((seq_len_kv + 63) / 64);
+        const int num_splits = choose_decode_kv_splits(
+            static_cast<int>(D), base_ctas, total_kv_tiles, num_splits_override);
+
+        torch::Tensor o_partial;
+        torch::Tensor lse_partial;
+        float* o_part_ptr = nullptr;
+        float* lse_part_ptr = nullptr;
+        if (num_splits > 1) {
+            o_partial = torch::empty({num_splits, B, H_q, S_q, D}, q.options().dtype(at::kFloat));
+            lse_partial = torch::empty({num_splits, B, H_q, S_q}, q.options().dtype(at::kFloat));
+            o_part_ptr = o_partial.data_ptr<float>();
+            lse_part_ptr = lse_partial.data_ptr<float>();
+        }
+
+        const uint16_t* q_ptr = static_cast<const uint16_t*>(q.data_ptr());
+        const bool aligned_q = is_aligned_bhsd_u16(q_ptr, q.stride(0), q.stride(1), q.stride(2));
+        const bool q_bf16 = (q.scalar_type() == at::kBFloat16);
+
+        dim3 grid(static_cast<unsigned int>(base_ctas), static_cast<unsigned int>(num_splits), 1);
+
+        #define LAUNCH_SPLITKV_DEC(HD, QBF, CAUSAL_VAL) \
+            sm75_sage_splitkv_decode_kernel<HD, QBF, CAUSAL_VAL><<<grid, 128, 0, stream>>>( \
+                q_ptr, \
+                k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(), \
+                reinterpret_cast<const half*>(v_fp16.data_ptr<at::Half>()), \
+                scale_v.data_ptr<float>(), \
+                out.data_ptr(), o_part_ptr, lse_part_ptr, out_t, \
+                q.stride(0), q.stride(1), q.stride(2), \
+                static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio, \
+                static_cast<int>(S_q), static_cast<int>(seq_len_kv), static_cast<int>(max_seq_pad64), \
+                num_q_tiles, num_splits, static_cast<int>(causal_q_offset), \
+                sm_scale_log2e, aligned_q)
+
+        if (D == 64) {
+            if (q_bf16) {
+                if (is_causal) { LAUNCH_SPLITKV_DEC(64, true, true); }
+                else { LAUNCH_SPLITKV_DEC(64, true, false); }
+            } else {
+                if (is_causal) { LAUNCH_SPLITKV_DEC(64, false, true); }
+                else { LAUNCH_SPLITKV_DEC(64, false, false); }
+            }
+        } else {
+            if (q_bf16) {
+                if (is_causal) { LAUNCH_SPLITKV_DEC(128, true, true); }
+                else { LAUNCH_SPLITKV_DEC(128, true, false); }
+            } else {
+                if (is_causal) { LAUNCH_SPLITKV_DEC(128, false, true); }
+                else { LAUNCH_SPLITKV_DEC(128, false, false); }
+            }
+        }
+        #undef LAUNCH_SPLITKV_DEC
+
+        if (num_splits > 1) {
+            const int64_t total_q_rows = B * H_q * S_q;
+            TORCH_CHECK(total_q_rows <= 2147483647LL, "Combine grid exceeds CUDA maxGridSize.x");
+            if (D == 64) {
+                sm75_sage_splitkv_combine_kernel<64>
+                    <<<static_cast<unsigned int>(total_q_rows), 32, 0, stream>>>(
+                        o_part_ptr, lse_part_ptr, out.data_ptr(), out_t, total_q_rows, num_splits);
+            } else {
+                sm75_sage_splitkv_combine_kernel<128>
+                    <<<static_cast<unsigned int>(total_q_rows), 64, 0, stream>>>(
+                        o_part_ptr, lse_part_ptr, out.data_ptr(), out_t, total_q_rows, num_splits);
+            }
+        }
+
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return out;
+    }
+
+    // Large-S_q prefill route directly against cached (k_int8, per-token scale_k, v_fp16, scale_v)
+    auto [q_int8, scale_q] = quant_q_impl(q, stream);
+    const int S_q_pad64 = static_cast<int>(q_int8.size(2));
+    const int num_q_blocks = S_q_pad64 / 64;
+    dim3 grid(static_cast<unsigned int>(H_q), static_cast<unsigned int>(num_q_blocks), static_cast<unsigned int>(B));
+
+    if (D == 64) {
+        if (is_causal) {
+            sm75_sage_attn_fwd_kernel<64, true, true, true><<<grid, 128, 0, stream>>>(
+                q_int8.data_ptr<int8_t>(), scale_q.data_ptr<float>(),
+                k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(),
+                reinterpret_cast<const half*>(v_fp16.data_ptr<at::Half>()),
+                scale_v.data_ptr<float>(), out.data_ptr(), out_t,
+                0, 0, D,
+                static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio,
+                static_cast<int>(S_q), static_cast<int>(seq_len_kv), S_q_pad64, static_cast<int>(max_seq_pad64),
+                static_cast<int>(causal_q_offset), sm_scale_log2e, true);
+        } else {
+            sm75_sage_attn_fwd_kernel<64, false, true, true><<<grid, 128, 0, stream>>>(
+                q_int8.data_ptr<int8_t>(), scale_q.data_ptr<float>(),
+                k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(),
+                reinterpret_cast<const half*>(v_fp16.data_ptr<at::Half>()),
+                scale_v.data_ptr<float>(), out.data_ptr(), out_t,
+                0, 0, D,
+                static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio,
+                static_cast<int>(S_q), static_cast<int>(seq_len_kv), S_q_pad64, static_cast<int>(max_seq_pad64),
+                static_cast<int>(causal_q_offset), sm_scale_log2e, true);
+        }
+    } else {
+        if (is_causal) {
+            sm75_sage_attn_fwd_kernel<128, true, true, true><<<grid, 128, 0, stream>>>(
+                q_int8.data_ptr<int8_t>(), scale_q.data_ptr<float>(),
+                k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(),
+                reinterpret_cast<const half*>(v_fp16.data_ptr<at::Half>()),
+                scale_v.data_ptr<float>(), out.data_ptr(), out_t,
+                0, 0, D,
+                static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio,
+                static_cast<int>(S_q), static_cast<int>(seq_len_kv), S_q_pad64, static_cast<int>(max_seq_pad64),
+                static_cast<int>(causal_q_offset), sm_scale_log2e, true);
+        } else {
+            sm75_sage_attn_fwd_kernel<128, false, true, true><<<grid, 128, 0, stream>>>(
+                q_int8.data_ptr<int8_t>(), scale_q.data_ptr<float>(),
+                k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(),
+                reinterpret_cast<const half*>(v_fp16.data_ptr<at::Half>()),
+                scale_v.data_ptr<float>(), out.data_ptr(), out_t,
+                0, 0, D,
+                static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio,
+                static_cast<int>(S_q), static_cast<int>(seq_len_kv), S_q_pad64, static_cast<int>(max_seq_pad64),
+                static_cast<int>(causal_q_offset), sm_scale_log2e, true);
+        }
+    }
+
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
 }
 
 torch::Tensor sm75_sage_attn_fwd(
@@ -1259,14 +2654,14 @@ torch::Tensor sm75_sage_attn_fwd(
     dim3 grid(static_cast<unsigned int>(H_q), static_cast<unsigned int>(num_q_blocks), static_cast<unsigned int>(B));
 
     #define LAUNCH_SAGE_FWD(HD, CAUSAL_VAL, VPAD_VAL) \
-        sm75_sage_attn_fwd_kernel<HD, CAUSAL_VAL, VPAD_VAL><<<grid, 128, 0, stream>>>( \
+        sm75_sage_attn_fwd_kernel<HD, CAUSAL_VAL, VPAD_VAL, false><<<grid, 128, 0, stream>>>( \
             q_int8.data_ptr<int8_t>(), scale_q.data_ptr<float>(), \
             k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(), \
             v_fp16_ptr, scale_v_ptr, out.data_ptr(), out_t, \
             v.stride(0), v.stride(1), v.stride(2), \
             static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio, \
             static_cast<int>(S_q), static_cast<int>(S_kv), S_q_pad64, S_kv_pad64, \
-            sm_scale_log2e, aligned_v)
+            0, sm_scale_log2e, aligned_v)
 
     if (D == 64) {
         if (is_causal) {
@@ -1294,5 +2689,7 @@ torch::Tensor sm75_sage_attn_fwd(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sage_quant_q_int8", &sage_quant_q_int8, "SM 7.5 SageAttention per-16-row Q INT8 quantizer");
     m.def("sage_quant_k_int8", &sage_quant_k_int8, "SM 7.5 SageAttention per-64-row K INT8 quantizer (+ smooth-K)");
+    m.def("sm75_sage_kv_cache_update", &sm75_sage_kv_cache_update, "SM 7.5 SageKVCache incremental INT8/FP16 update");
+    m.def("sm75_sage_attn_kvcache_fwd", &sm75_sage_attn_kvcache_fwd, "SM 7.5 SageKVCache Split-KV decode & prefill forward");
     m.def("sm75_sage_attn_fwd", &sm75_sage_attn_fwd, "SM 7.5 SageAttention-1 fused forward pass");
 }

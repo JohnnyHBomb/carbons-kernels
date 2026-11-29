@@ -7,17 +7,21 @@ import unittest
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 
 from carbons_kernels.common.bench_harness import compute_parity
 from carbons_kernels.common.sass_audit import audit_so_file, find_cuobjdump
 from carbons_kernels.mxfp4_tc import (
     E2M1_VALUES,
+    FusedMXFP4Linear,
     TuringMXFP4Linear,
     dequant_mxfp4_ref,
     dequant_nvfp4_ref,
     load_extension,
     pack_mxfp4,
     pack_nvfp4,
+    prepack_mxfp4_fused_weights,
+    turing_mxfp4_fused_linear,
     turing_mxfp4_gemm,
     turing_nvfp4_gemm,
 )
@@ -53,6 +57,45 @@ class TestMXFP4CpuAndSass(unittest.TestCase):
         parity = compute_parity(deq, w)
         self.assertLess(parity.rel_frob, 0.16)
 
+    def test_cpu_prepack_fused_qkv_and_gate_up_swiglu_interleaving(self) -> None:
+        torch.manual_seed(2026)
+        wq = torch.randn(64, 96, dtype=torch.float32)
+        wk = torch.randn(16, 96, dtype=torch.float32)
+        wv = torch.randn(16, 96, dtype=torch.float32)
+        bq = torch.randn(64, dtype=torch.float16)
+        bv = torch.randn(16, dtype=torch.float16)
+
+        fused_raw = prepack_mxfp4_fused_weights([wq, wk, wv], biases=[bq, None, bv], fmt="mxfp4")
+        fused_from_packed = prepack_mxfp4_fused_weights(
+            [pack_mxfp4(wq), pack_mxfp4(wk), pack_mxfp4(wv)],
+            biases=[bq, None, bv],
+            fmt="mxfp4",
+            in_features=96,
+        )
+        self.assertEqual(fused_raw.split_sizes, (64, 16, 16))
+        self.assertEqual(fused_raw.total_out_features, 96)
+        self.assertTrue(torch.equal(fused_raw.w_fp4, fused_from_packed.w_fp4))
+        self.assertTrue(torch.equal(fused_raw.scale_w, fused_from_packed.scale_w))
+        assert fused_raw.bias is not None
+        self.assertTrue(torch.equal(fused_raw.bias[:64], bq))
+        self.assertTrue(torch.all(fused_raw.bias[64:80] == 0).item())
+        self.assertTrue(torch.equal(fused_raw.bias[80:], bv))
+
+        # Verify pairwise [gate_0, up_0, gate_1, up_1, ...] row interleaving for fuse_swiglu=True
+        wg = torch.randn(37, 64, dtype=torch.float32)
+        wu = torch.randn(37, 64, dtype=torch.float32)
+        bg = torch.randn(37, dtype=torch.float32)
+        bu = torch.randn(37, dtype=torch.float32)
+        f_sw = prepack_mxfp4_fused_weights([wg, wu], biases=[bg, bu], fmt="mxfp4", fuse_swiglu=True)
+        self.assertTrue(f_sw.fuse_swiglu)
+        self.assertEqual(f_sw.w_fp4.shape, (74, 32))
+        deq_sw = dequant_mxfp4_ref(f_sw.w_fp4, f_sw.scale_w, k_dim=64)
+        self.assertTrue(torch.equal(deq_sw[0::2], dequant_mxfp4_ref(pack_mxfp4(wg), k_dim=64)))
+        self.assertTrue(torch.equal(deq_sw[1::2], dequant_mxfp4_ref(pack_mxfp4(wu), k_dim=64)))
+        assert f_sw.bias is not None
+        self.assertTrue(torch.equal(f_sw.bias[0::2], bg))
+        self.assertTrue(torch.equal(f_sw.bias[1::2], bu))
+
     def test_sm75_extension_compile_and_sass_audit(self) -> None:
         import subprocess
 
@@ -66,8 +109,6 @@ class TestMXFP4CpuAndSass(unittest.TestCase):
             text=True,
             check=True,
         ).stdout
-        # Note: on SM 7.5, cuobjdump disassembles mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32
-        # as 'IMMA.8816.S8.S8' (whereas common.sass_audit searches 'IMMA.8816.S32').
         imma_8816_total = audit.imma_8816_s32 + sass_raw.count("IMMA.8816.S8.S8")
         self.assertGreater(audit.hmma_1688_f32, 0, "Expected HMMA.1688.F32 instructions in SASS")
         self.assertGreater(imma_8816_total, 0, "Expected IMMA.8816.S8.S8 instructions in SASS")
@@ -102,8 +143,7 @@ class TestMXFP4GpuParity(unittest.TestCase):
             self.assertLess(compute_parity(deq_gpu, deq_cpu).rel_frob, 1e-5)
 
     def test_exact_all_16_e2m1_nibbles_including_neg_zero(self) -> None:
-        # Exhaustively test all 16 raw 4-bit nibbles (0x0..0xF including 0x8 = -0.0)
-        nibbles = torch.arange(16, dtype=torch.uint8, device="cuda").repeat(4)  # 64 elems = 32 packed bytes
+        nibbles = torch.arange(16, dtype=torch.uint8, device="cuda").repeat(4)
         lo = nibbles[0::2]
         hi = nibbles[1::2]
         packed_row = lo | (hi << 4)
@@ -113,7 +153,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
         w_ref = dequant_mxfp4_ref(w_fp4, s_e8m0, k_dim=64, out_dtype=torch.float32)
         self.assertEqual(len(E2M1_VALUES), 16)
 
-        # Integer-valued activations in [-64, 64] where even W4A8 dynamic INT8 can be tested cleanly
         torch.manual_seed(11)
         a_fp16 = torch.randn(24, 64, device="cuda", dtype=torch.float16)
         ref = a_fp16.float() @ w_ref.t()
@@ -128,7 +167,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
         self.assertEqual(p_imma.non_finite, 0)
         self.assertLess(p_imma.rel_frob, 0.015)
 
-        # When activations are exact multiples of amax/127 (e.g. uniform +/-1.0), IMMA is also exact!
         a_exact = torch.where(
             torch.randn(16, 64, device="cuda") > 0,
             torch.ones(16, 64, device="cuda", dtype=torch.float16),
@@ -147,7 +185,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
         w_base = torch.randn(n_rows, k_cols, device="cuda", dtype=torch.float32)
         w_fp4, _ = pack_mxfp4(w_base)
 
-        # Assign E8M0 exponents spanning 2^-40 (87) to 2^+40 (167), plus extreme 2^-127 (0)
         exps = torch.tensor([-127, -40, -30, -15, 0, 15, 30, 35, 40], device="cuda", dtype=torch.int32)
         raw_scales = (exps + 127).to(torch.uint8).unsqueeze(0).expand(n_rows, num_blocks).contiguous()
         w_ref = dequant_mxfp4_ref(w_fp4, raw_scales, k_dim=k_cols, out_dtype=torch.float32)
@@ -170,7 +207,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
         torch.manual_seed(42)
         for m_rows in (4, 32, 256):
             a_bf16 = torch.randn(m_rows, 512, device="cuda", dtype=torch.float32)
-            # Inject severe 1e5 LLM activation outlier channels & tokens (exceeds FP16 max 65504!)
             a_bf16[:, 13] = 1.0e5
             a_bf16[:, 277] = -1.0e5
             a_bf16[0, 0:32] = 1.0e5
@@ -246,7 +282,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
                 self.assertEqual(pnv_imma.non_finite, 0)
                 self.assertLess(pnv_imma.rel_frob, 0.025)
 
-        # Verify 3D [B, S, K] input through TuringMXFP4Linear for both mxfp4 & nvfp4
         lin_fp16 = torch.nn.Linear(130, 194, bias=True, device="cuda", dtype=torch.float16)
         x_3d = torch.randn(2, 19, 130, device="cuda", dtype=torch.float16)
         for fmt in ("mxfp4", "nvfp4"):
@@ -277,7 +312,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
                 self.assertLess(p_imma.rel_frob, 0.015)
 
     def test_above_65536_wide_adaln_and_long_video_shapes(self) -> None:
-        # Wide adaLN: M=1, N=80640, K=1024
         x_wide = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
         w_wide = torch.randn(80640, 1024, device="cuda", dtype=torch.bfloat16) * (1.0 / 32.0)
         pmx_w = pack_mxfp4(w_wide)
@@ -290,7 +324,6 @@ class TestMXFP4GpuParity(unittest.TestCase):
         del x_wide, w_wide, pmx_w, ref_w
         torch.cuda.empty_cache()
 
-        # Long video sequence: M=80000, N=1024, K=1024
         x_long = torch.randn(80000, 1024, device="cuda", dtype=torch.bfloat16)
         w_long = torch.randn(1024, 1024, device="cuda", dtype=torch.bfloat16) * (1.0 / 32.0)
         pmx_l = pack_mxfp4(w_long)
@@ -300,6 +333,118 @@ class TestMXFP4GpuParity(unittest.TestCase):
             pm_l = compute_parity(out_l, ref_l)
             self.assertEqual(pm_l.non_finite, 0)
             self.assertLess(pm_l.rel_frob, tol)
+
+    def test_fused_qkv_zero_copy_views_and_exact_parity(self) -> None:
+        torch.manual_seed(20261128)
+        hidden, h_q, h_kv, d = 4096, 32, 8, 128
+        wq = torch.randn(h_q * d, hidden, device="cuda", dtype=torch.bfloat16) * (1.0 / 64.0)
+        wk = torch.randn(h_kv * d, hidden, device="cuda", dtype=torch.bfloat16) * (1.0 / 64.0)
+        wv = torch.randn(h_kv * d, hidden, device="cuda", dtype=torch.bfloat16) * (1.0 / 64.0)
+        bq = torch.randn(h_q * d, device="cuda", dtype=torch.bfloat16) * 0.1
+        bv = torch.randn(h_kv * d, device="cuda", dtype=torch.bfloat16) * 0.1
+
+        for fmt in ("mxfp4", "nvfp4"):
+            for mode in ("hmma", "imma"):
+                fused_mod = FusedMXFP4Linear.from_weights(
+                    [wq, wk, wv], biases=[bq, None, bv], fmt=fmt, mode=mode
+                )
+                for m_batch in (1, 8, 32, 96):
+                    x = torch.randn(m_batch, 1, hidden, device="cuda", dtype=torch.bfloat16)
+                    if m_batch == 8:
+                        x[:, 0, :16] = 8.0e4
+                    q, k, v = fused_mod(x, out_dtype="bf16")  # type: ignore[misc]
+                    self.assertEqual(q.shape, (m_batch, 1, h_q * d))
+                    self.assertEqual(k.shape, (m_batch, 1, h_kv * d))
+                    self.assertEqual(v.shape, (m_batch, 1, h_kv * d))
+
+                    # Zero-copy slice check: all three views share identical underlying storage
+                    base_ptr = q.untyped_storage().data_ptr()
+                    self.assertEqual(k.untyped_storage().data_ptr(), base_ptr)
+                    self.assertEqual(v.untyped_storage().data_ptr(), base_ptr)
+
+                    # Zero-copy head reshape + transpose check
+                    q_bhsd = q.view(m_batch, 1, h_q, d).transpose(1, 2)
+                    self.assertEqual(q_bhsd.untyped_storage().data_ptr(), base_ptr)
+                    self.assertEqual(q_bhsd.stride(-1), 1)
+
+                    if fmt == "mxfp4":
+                        wq_ref = dequant_mxfp4_ref(pack_mxfp4(wq), out_dtype=torch.float32)
+                        wk_ref = dequant_mxfp4_ref(pack_mxfp4(wk), out_dtype=torch.float32)
+                        wv_ref = dequant_mxfp4_ref(pack_mxfp4(wv), out_dtype=torch.float32)
+                    else:
+                        w_cat = torch.cat([wq, wk, wv], dim=0)
+                        w_cat_ref = dequant_nvfp4_ref(pack_nvfp4(w_cat), out_dtype=torch.float32)
+                        wq_ref, wk_ref, wv_ref = torch.split(w_cat_ref, [h_q * d, h_kv * d, h_kv * d], dim=0)
+
+                    xf = x.float()
+                    ref_q = F.linear(xf, wq_ref, bq.float())
+                    ref_k = F.linear(xf, wk_ref)
+                    ref_v = F.linear(xf, wv_ref, bv.float())
+                    tol = 5e-3 if mode == "hmma" else 0.025
+                    for out_t, ref_t in ((q, ref_q), (k, ref_k), (v, ref_v)):
+                        par = compute_parity(out_t, ref_t)
+                        self.assertEqual(par.non_finite, 0)
+                        self.assertLess(par.rel_frob, tol)
+
+    def test_fused_gate_up_and_swiglu_epilogue_across_regimes_and_8e4_outliers(self) -> None:
+        torch.manual_seed(20261129)
+        configs = [
+            # (M, N_mlp, K, with_bias, inject_8e4) — covers Split-K>1 (N_mlp=512), Split-K=1 (N_mlp=11008), odd N_mlp=37, prefill M=96/256
+            (1, 37, 128, True, False),
+            (1, 512, 4096, True, True),
+            (8, 11008, 4096, False, True),
+            (32, 11008, 4096, True, True),
+            (96, 512, 1024, False, False),
+            (256, 512, 1024, True, True),
+        ]
+        for m_rows, n_mlp, k_cols, use_bias, inject_8e4 in configs:
+            wg = torch.randn(n_mlp, k_cols, device="cuda", dtype=torch.bfloat16) * (1.0 / math.sqrt(k_cols) if False else 1.0 / 64.0)
+            wu = torch.randn(n_mlp, k_cols, device="cuda", dtype=torch.bfloat16) * (1.0 / 64.0)
+            bg = torch.randn(n_mlp, device="cuda", dtype=torch.bfloat16) * 0.05 if use_bias else None
+            bu = torch.randn(n_mlp, device="cuda", dtype=torch.bfloat16) * 0.05 if use_bias else None
+
+            x = torch.randn(m_rows, k_cols, device="cuda", dtype=torch.bfloat16)
+            if inject_8e4:
+                x[:, :8] = 8.0e4
+                if k_cols > 64:
+                    x[:, 32:40] = -8.0e4
+
+            for fmt in ("mxfp4", "nvfp4"):
+                packed_sw = prepack_mxfp4_fused_weights(
+                    [wg, wu], biases=[bg, bu] if use_bias else None, fmt=fmt, fuse_swiglu=True
+                )
+                if fmt == "mxfp4":
+                    w_inter_ref = dequant_mxfp4_ref(packed_sw.w_fp4, packed_sw.scale_w, k_dim=k_cols)
+                else:
+                    assert packed_sw.global_scale is not None
+                    w_inter_ref = dequant_nvfp4_ref(
+                        packed_sw.w_fp4, packed_sw.scale_w, packed_sw.global_scale, k_dim=k_cols
+                    )
+                wg_ref = w_inter_ref[0::2]
+                wu_ref = w_inter_ref[1::2]
+                g_ref = F.linear(x.float(), wg_ref, bg.float() if bg is not None else None)
+                u_ref = F.linear(x.float(), wu_ref, bu.float() if bu is not None else None)
+                swiglu_ref = F.silu(g_ref) * u_ref
+
+                for mode, tol in (("hmma", 5e-3), ("imma", 0.035)):
+                    y_sw = turing_mxfp4_fused_linear(x, packed_sw, mode=mode, out_dtype="bf16")
+                    assert isinstance(y_sw, torch.Tensor)
+                    self.assertEqual(y_sw.shape, (m_rows, n_mlp))
+                    par = compute_parity(y_sw, swiglu_ref)
+                    self.assertEqual(par.non_finite, 0, f"Non-finite in SwiGLU {(m_rows, n_mlp, k_cols, fmt, mode)}")
+                    self.assertLess(
+                        par.rel_frob, tol, f"High rel_frob={par.rel_frob} on {(m_rows, n_mlp, k_cols, fmt, mode)}"
+                    )
+
+        # Wide >65,536 total rows check on fuse_swiglu=True: N_mlp = 40320 -> N_total = 80640
+        x_w = torch.randn(1, 512, device="cuda", dtype=torch.bfloat16)
+        wg_w = torch.randn(40320, 512, device="cuda", dtype=torch.bfloat16) * (1.0 / 32.0)
+        wu_w = torch.randn(40320, 512, device="cuda", dtype=torch.bfloat16) * (1.0 / 32.0)
+        mod_w = FusedMXFP4Linear.from_weights([wg_w, wu_w], fmt="mxfp4", mode="imma", fuse_swiglu=True)
+        out_w = mod_w(x_w, out_dtype="bf16")
+        assert isinstance(out_w, torch.Tensor)
+        self.assertEqual(out_w.shape, (1, 40320))
+        self.assertEqual(int((~torch.isfinite(out_w.float())).sum().item()), 0)
 
 
 if __name__ == "__main__":

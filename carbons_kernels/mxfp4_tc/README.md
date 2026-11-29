@@ -15,6 +15,10 @@
      preserving **100% of FP4 weight precision** in signed `INT8`.
    - Paired with dynamic per-block `INT8` activation quantization (`W4A8`, fused inline for `M ≤ 32` Split-K decode and vectorized `O(M·K)` pre-quantization for `M > 32` prefill), executing Turing's 2×-rate `mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32` (`IMMA.8816.S8.S8`) and rescaling the exact `INT32` block dot product by `scale_a * (scale_w * 0.5f)` in FP32.
 
+3. **Fused Multi-Projection Decode (`FusedMXFP4Linear` / `prepack_mxfp4_fused_weights` / `fuse_swiglu=True`):**
+   - Concatenates `[W_q, W_k, W_v]` or `[W_gate, W_up]` along `N` so decode launches **1** GEMV instead of 3 or 2, reading activation `x` once and returning zero-copy slice views `(q, k, v)` (`q.untyped_storage().data_ptr() == k.untyped_storage().data_ptr()`).
+   - **Zero-Spill Register-Pair SwiGLU Epilogue (`fuse_swiglu=True`):** When packing `[W_gate, W_up]` with `fuse_swiglu=True`, rows are interleaved pairwise `[gate_0, up_0, gate_1, up_1, ...]`. Because every SM 7.5 `HMMA.1688` and `IMMA.8816` thread already holds adjacent column pairs `(2j, 2j+1)` in registers `(v0, v1)` at epilogue store (`store_pair_rt`), `silu(v0) * v1` executes directly in registers before writing `[M, N_inter]` — **eliminating the `[M, 2 * N_inter]` global intermediate tensor and separate SwiGLU kernel launch with `0` extra mainloop registers and `0` spills**.
+
 ## API Surface
 
 ```python
@@ -27,10 +31,13 @@ from carbons_kernels.mxfp4_tc import (
     turing_mxfp4_gemm,
     turing_nvfp4_gemm,
     TuringMXFP4Linear,
+    FusedMXFP4Linear,
+    prepack_mxfp4_fused_weights,
+    turing_mxfp4_fused_linear,
 )
 
-x = torch.randn(16, 4096, device="cuda", dtype=torch.float16)
-w = torch.randn(4096, 4096, device="cuda", dtype=torch.float16)
+x = torch.randn(16, 4096, device="cuda", dtype=torch.bfloat16)
+w = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
 
 # OCP MXFP4 (E2M1 + per-32 E8M0)
 w_fp4, scale_e8m0 = pack_mxfp4(w)
@@ -41,16 +48,29 @@ y_imma = turing_mxfp4_gemm(x, w_fp4, scale_e8m0, mode="imma")  # 2x-rate W4A8
 w_nv, scale_e4m3, global_scale = pack_nvfp4(w)
 y_nv = turing_nvfp4_gemm(x, w_nv, scale_e4m3, global_scale, mode="hmma")
 
-# Drop-in nn.Linear wrapper
+# Drop-in nn.Linear & Fused QKV / Gate+Up+SwiGLU wrappers
 lin = TuringMXFP4Linear.from_weight(w, fmt="mxfp4", mode="imma")
 out = lin(x)
+
+wq = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
+wk = torch.randn(1024, 4096, device="cuda", dtype=torch.bfloat16)
+wv = torch.randn(1024, 4096, device="cuda", dtype=torch.bfloat16)
+qkv_proj = FusedMXFP4Linear.from_weights([wq, wk, wv], fmt="mxfp4", mode="imma")
+q, k, v = qkv_proj(x)  # Single GEMM + zero-copy slice views
+
+w_gate = torch.randn(11008, 4096, device="cuda", dtype=torch.bfloat16)
+w_up = torch.randn(11008, 4096, device="cuda", dtype=torch.bfloat16)
+gate_up_swiglu = FusedMXFP4Linear.from_weights(
+    [w_gate, w_up], fmt="mxfp4", mode="imma", fuse_swiglu=True
+)
+mlp_hidden = gate_up_swiglu(x)  # [16, 11008], fused in-register silu(gate) * up
 ```
 
 ## Qualified SM 7.5 Measurements (200 W NVIDIA TITAN RTX)
 
 ### 1. Offline SASS & Register-Spill Audit (`sm_75`)
 - **Instruction counts (`carbons_sm75_mxfp4_tc_ext.so`):** `672 HMMA.1688.F32`, `544 IMMA.8816.S8.S8`, `480 LDSM`, `156 LDG.E.128`, `280 STS.128`.
-- **Spills & memory:** **`0` register spill stores (`STL=0`), `0` register spill loads (`LDL=0`), `0` bytes local stack frame** across all 50 kernel specializations; maximum dynamic shared memory is `26.0 KiB` (`< 64 KiB`). Supports `M, N, K <= 2^30` (`int64_t` indexing + `blockIdx.x` decode N-grid, verified on `(1, 80640, 1024)` wide `adaLN` and `(80000, 1024, 1024)` long video sequences).
+- **Spills & memory:** **`0` register spill stores (`STL=0`), `0` register spill loads (`LDL=0`), `0` bytes local stack frame** across all 77 kernel specializations; maximum dynamic shared memory is `26.0 KiB` (`< 64 KiB`). Supports `M, N, K <= 2^30` (`int64_t` indexing + `blockIdx.x` decode N-grid, verified on `(1, 80640, 1024)` wide `adaLN` and `(80000, 1024, 1024)` long video sequences).
 
 ### 2. Adversarial Numerical Parity vs IEEE FP32 Reference (`0` Non-Finite Outputs)
 
@@ -95,3 +115,20 @@ out = lin(x)
 - **BF16 `1e5`-Outlier GEMM vs Stock PyTorch BF16 (`4096 × 4096`, `3.76×` smaller weight VRAM):**
   - `M=16`: **`7.31×` (`hmma`, `0.0989 ms`) / `8.61×` (`imma`, `0.0840 ms`)** vs stock PyTorch BF16 (`0.7229 ms`).
   - `M=2048`: **`4.05×` (`hmma`, `28.09 TFLOPS`) / `5.20×` (`imma`, `36.11 TOPS`)** vs stock PyTorch BF16 (`6.94 TFLOPS`).
+
+### 5. Fused Decode Multi-Projections (`FusedMXFP4Linear`: `QKV` & `Gate+Up+SwiGLU`, Paired ABBA `n=25`)
+
+Llama-7B / GQA-32/8 decode shapes (`hidden=4096, kv_out=1024, mlp=11008`, `BF16` I/O on 200 W NVIDIA TITAN RTX):
+
+| Mode | Batch `M` | `Q + K + V` (3 ops) | **`FusedQKV` (1 op + slice views)** | `QKV` Speedup | `Gate + Up + SwiGLU` (3 ops) | `FusedGateUp + SwiGLU` (2 ops) | **`FusedSwiGLU` (`fuse_swiglu=True`, 1 op)** | `FusedSwi` vs 3-op / vs 2-op |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `imma` | `1` | `0.1083 ms` | **`0.0837 ms`** | **`1.29×`** | **`0.2662 ms`** | `0.2824 ms` | `0.2904 ms` | `0.96×` / `0.97×` |
+| `imma` | `8` | `0.1185 ms` | **`0.0982 ms`** | **`1.21×`** | **`0.2949 ms`** | `0.3011 ms` | `0.3052 ms` | `0.97×` / `0.99×` |
+| `imma` | `32` | `0.1463 ms` | **`0.1204 ms`** | **`1.22×`** | `0.3785 ms` | `0.3502 ms` | **`0.3416 ms`** | **`1.14×` / `1.03×`** |
+| `hmma` | `1` | `0.1467 ms` | **`0.1329 ms`** | **`1.10×`** | `0.3339 ms` | `0.3095 ms` | **`0.3072 ms`** | **`1.06×` / `1.01×`** |
+| `hmma` | `8` | `0.1358 ms` | **`0.1225 ms`** | **`1.11×`** | `0.3261 ms` | `0.3215 ms` | **`0.3095 ms`** | **`1.06×` / `1.04×`** |
+| `hmma` | `32` | `0.1684 ms` | **`0.1526 ms`** | **`1.10×`** | `0.4309 ms` | `0.4116 ms` | **`0.3953 ms`** | **`1.13×` / `1.04×`** |
+
+- **Regime Judgement:**
+  - **Fused `QKV` (`N=6144`)** wins across **every** batch size and Tensor Core path (`1.21×–1.29×` on `imma`, `1.10×–1.11×` on `hmma`), eliminating two kernel launches and two redundant `x` reads with zero-copy slice views.
+  - **Fused `Gate+Up -> SwiGLU` (`fuse_swiglu=True`, `N=22016 -> 11008`)** wins across **all `hmma` batch sizes** (`1.06×–1.13×`) and on **`imma` at `M=32`** (`1.14×` vs 3-op, saving `1.97 MiB` of `[32, 22016]` intermediate scratch). In isolated `imma` MLP microbenchmarks at `M=1, 8`, separate `N=11008` triggers `split_k=2` (`344` CTAs with `K_split=2048`) whereas fused `N=22016` already fills `344` CTAs at `split_k=1` (`0.96×–0.97×` standalone), while in full Transformer decode blocks (`Workload B`: `4` GEMMs vs `7` GEMMs + `SageKVCache` + RMSNorm/RoPE), `P2_fused_qkv_swiglu` delivers the lowest end-to-end block latency across all `M ∈ {1, 8, 32}` (`0.646 / 0.721 / 1.098 ms` at `S_kv=2048`, **`1.30× / 1.81× / 2.97×` vs `S5b_mxfp4_imma`**; `0.641 / 0.797 / 1.436 ms` at `S_kv=4096`, **`1.46× / 2.40× / 3.87×` vs `S5b_mxfp4_imma`**) while cutting `M=32` block scratch `ActMiB` from `201.36 MiB` to **`5.61 MiB`**.
