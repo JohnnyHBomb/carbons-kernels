@@ -13,6 +13,7 @@ import torch
 from torch.utils.cpp_extension import load
 
 OutDtypeArg = Literal["fp16", "bf16", "fp32"] | torch.dtype | None
+PVQuantArg = Literal["fp16", "int8"]
 
 _EXT = None
 _ROOT = Path(__file__).resolve().parent
@@ -79,6 +80,14 @@ def _resolve_out_dtype_code(out_dtype: OutDtypeArg, default_dtype: torch.dtype) 
     )
 
 
+def _resolve_pv_quant_code(pv_quant: PVQuantArg) -> int:
+    if pv_quant == "fp16":
+        return 0
+    if pv_quant == "int8":
+        return 1
+    raise ValueError(f"Unsupported pv_quant={pv_quant!r}; expected 'fp16' or 'int8'")
+
+
 def sage_quantize_q(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize Query [B, H_q, S_q, D] per 16-row warp block into padded INT8 + FP32 scales."""
     ext = load_extension()
@@ -94,6 +103,16 @@ def sage_quantize_k(
     ext = load_extension()
     k_in = _ensure_last_dim_contiguous(k)
     return ext.sage_quant_k_int8(k_in, bool(smooth_k))
+
+
+def sage_quantize_v(
+    v: torch.Tensor,
+    smooth_v: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize Value [B, H_kv, S_kv, D] into transposed [B, H_kv, S_pad64/64, D, 64] INT8 + scales + V mean."""
+    ext = load_extension()
+    v_in = _ensure_last_dim_contiguous(v)
+    return ext.sage_quant_v_int8(v_in, bool(smooth_v))
 
 
 @dataclass
@@ -383,8 +402,10 @@ def turing_sage_attention(
     sm_scale: float | None = None,
     smooth_k: bool = True,
     out_dtype: OutDtypeArg = None,
+    pv_quant: PVQuantArg = "fp16",
+    smooth_v: bool = True,
 ) -> torch.Tensor:
-    """SM 7.5 (Turing) SageAttention-1 forward pass (`IMMA.8816.S8.S8` Q@K^T + `HMMA.1688.F32` P@V).
+    """SM 7.5 (Turing) SageAttention-1/2 forward pass (`IMMA.8816.S8.S8` Q@K^T + FP16 HMMA or INT8 IMMA P@V).
 
     Args:
         q: Query tensor [B, H_q, S_q, D] in torch.bfloat16 or torch.float16 (D in {64, 128}).
@@ -395,6 +416,10 @@ def turing_sage_attention(
         smooth_k: Subtract per-KV-head channel mean `K - mean_s(K)` before INT8 quantization
                   (softmax-invariant; substantially reduces INT8 quantization error on biased K).
         out_dtype: Output dtype (`None` -> matches `q.dtype`, or `'bf16'`/`'fp16'`/`'fp32'`/`torch.dtype`).
+        pv_quant: `'fp16'` (default backward-compatible `HMMA.1688.F32` P@V) or `'int8'`
+                  (SageAttention-2 `IMMA.8816.S8.S8` P@V with per-row local-max P scaling).
+        smooth_v: When `pv_quant != 'fp16'`, subtract per-KV-head channel mean `V - mean_s(V)` before
+                  INT8 quantization and add `mean_s(V)` back at the epilogue (exact shift invariance).
 
     Returns:
         Attention output tensor [B, H_q, S_q, D] in the requested `out_dtype`.
@@ -406,8 +431,19 @@ def turing_sage_attention(
         )
     scale = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(q.shape[-1]))
     out_code = _resolve_out_dtype_code(out_dtype, q.dtype)
+    pv_code = _resolve_pv_quant_code(pv_quant)
     q_in = _ensure_last_dim_contiguous(q)
     k_in = _ensure_last_dim_contiguous(k)
     v_in = _ensure_last_dim_contiguous(v)
     ext = load_extension()
-    return ext.sm75_sage_attn_fwd(q_in, k_in, v_in, bool(is_causal), scale, bool(smooth_k), out_code)
+    return ext.sm75_sage_attn_fwd(
+        q_in,
+        k_in,
+        v_in,
+        bool(is_causal),
+        scale,
+        bool(smooth_k),
+        out_code,
+        pv_code,
+        bool(smooth_v),
+    )

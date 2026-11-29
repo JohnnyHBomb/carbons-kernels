@@ -18,6 +18,7 @@ from carbons_kernels.sage_sm75 import (
     load_extension,
     sage_quantize_k,
     sage_quantize_q,
+    sage_quantize_v,
     turing_sage_attention,
     turing_sage_attention_kvcache,
 )
@@ -145,8 +146,31 @@ class TestSageSM75SassAudit(unittest.TestCase):
 
         for stack_str in re.findall(r"STACK:(\d+)", audit.resource_usage):
             self.assertEqual(int(stack_str), 0, f"Non-zero stack frame:\n{audit.resource_usage}")
+        for local_str in re.findall(r"LOCAL:(\d+)", audit.resource_usage):
+            self.assertEqual(int(local_str), 0, f"Non-zero local memory:\n{audit.resource_usage}")
         for smem_str in re.findall(r"SHARED:(\d+)", audit.resource_usage):
             self.assertLess(int(smem_str), 65536, f"Shared memory >= 64 KiB:\n{audit.resource_usage}")
+
+        # Verify Full-IMMA P@V kernels emit IMMA.8816.S8.S8 for BOTH Q@K^T and P@V (and 0 HMMA)
+        imma_pv_d128_blocks = [
+            blk for blk in sass_raw.split("Function ") if "sm75_sage_attn_imma_pv_kernelILi128E" in blk
+        ]
+        imma_pv_d64_blocks = [
+            blk for blk in sass_raw.split("Function ") if "sm75_sage_attn_imma_pv_kernelILi64E" in blk
+        ]
+        self.assertEqual(len(imma_pv_d128_blocks), 4)
+        self.assertEqual(len(imma_pv_d64_blocks), 4)
+        for blk in imma_pv_d128_blocks:
+            self.assertEqual(blk.count("IMMA.8816.S8.S8"), 256)
+            self.assertEqual(blk.count("HMMA.1688.F32"), 0)
+        for blk in imma_pv_d64_blocks:
+            self.assertEqual(blk.count("IMMA.8816.S8.S8"), 128)
+            self.assertEqual(blk.count("HMMA.1688.F32"), 0)
+
+        # Invalid pv_quant validation (CPU check before CUDA touch)
+        q_cpu = torch.zeros((1, 2, 16, 64), dtype=torch.float16)
+        with self.assertRaises(ValueError):
+            turing_sage_attention(q_cpu, q_cpu, q_cpu, pv_quant="int4")  # type: ignore[arg-type]
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for Stage B live silicon parity tests")
@@ -509,6 +533,157 @@ class TestSageSM75NumericalParity(unittest.TestCase):
                 self.assertEqual(met.non_finite, 0)
                 self.assertGreater(met.cosine, 0.999)
                 self.assertLess(met.rel_frob, 0.025)
+
+    def test_prepass_quantize_v_transpose_padding_and_mean_v(self) -> None:
+        b, h_kv, s_kv, d = 2, 6, 519, 128
+        v_bias = torch.randn(b, h_kv, 1, d, device=self.device, dtype=torch.float32) * 9.0
+        v = (torch.randn(b, h_kv, s_kv, d, device=self.device, dtype=torch.float32) + v_bias).to(torch.bfloat16)
+
+        v_i8_t, sv_tile, sv_chan, mean_v = sage_quantize_v(v, smooth_v=True)
+        self.assertEqual(v_i8_t.shape, (b, h_kv, 9, d, 64))
+        self.assertEqual(sv_tile.shape, (b, h_kv, 9))
+        self.assertEqual(sv_chan.shape, (b, h_kv, d))
+        self.assertEqual(mean_v.shape, (b, h_kv, d))
+        # Tail positions 519..575 in block 8 (local indices 7..63) must be zero-padded
+        self.assertTrue(torch.all(v_i8_t[:, :, 8, :, 7:] == 0).item())
+
+        ref_mean_v = v.float().mean(dim=2)
+        self.assertLess(float((mean_v - ref_mean_v).abs().max().item()), 1e-4)
+
+    def test_imma_pv_unit_normal_mha_gqa_causal_noncausal_d64_d128(self) -> None:
+        configs = [
+            (1, 24, 24, 2048, 2048, 128, False, torch.bfloat16),
+            (1, 24, 24, 2048, 2048, 128, False, torch.float16),
+            (2, 16, 16, 512, 512, 64, False, torch.bfloat16),
+            (2, 16, 16, 512, 512, 64, True, torch.float16),
+            (2, 32, 8, 512, 512, 64, True, torch.bfloat16),
+            (1, 32, 8, 1024, 1024, 128, False, torch.bfloat16),
+            (1, 32, 8, 1024, 1024, 128, True, torch.bfloat16),
+            (1, 16, 4, 257, 519, 128, False, torch.bfloat16),
+            (1, 16, 4, 300, 519, 64, True, torch.float16),
+        ]
+        print("\n=== Full-IMMA P@V (`pv_quant='int8'`) Unit-Normal Parity ===")
+        for b, h_q, h_kv, s_q, s_kv, d, causal, dtype in configs:
+            with self.subTest(B=b, H_q=h_q, H_kv=h_kv, S_q=s_q, S_kv=s_kv, D=d, causal=causal, dtype=str(dtype)):
+                q = torch.randn(b, h_q, s_q, d, device=self.device, dtype=dtype)
+                k = torch.randn(b, h_kv, s_kv, d, device=self.device, dtype=dtype)
+                v = torch.randn(b, h_kv, s_kv, d, device=self.device, dtype=dtype)
+                ref = _fp32_sdpa_ref(q, k, v, is_causal=causal)
+                out = turing_sage_attention(
+                    q, k, v, is_causal=causal, smooth_k=True, pv_quant="int8", smooth_v=True
+                )
+                self.assertEqual(out.dtype, dtype)
+                m = _compute_sage_metrics(out, ref)
+                self.assertEqual(m.non_finite, 0)
+                self.assertGreater(m.cosine, 0.999, f"Expected cosine > 0.999, got {m.cosine}")
+                self.assertLess(m.rel_frob, 0.035, f"Unexpectedly high rel_frob={m.rel_frob}")
+
+        # Transposed non-contiguous [B, S, H, D].transpose(1, 2) + out_dtype checks
+        q_t = torch.randn(1, 517, 16, 128, device=self.device, dtype=torch.bfloat16).transpose(1, 2)
+        k_t = torch.randn(1, 517, 4, 128, device=self.device, dtype=torch.bfloat16).transpose(1, 2)
+        v_t = torch.randn(1, 517, 4, 128, device=self.device, dtype=torch.bfloat16).transpose(1, 2)
+        ref_t = _fp32_sdpa_ref(q_t, k_t, v_t, is_causal=False)
+        for req_dt, exp_dt in ((None, torch.bfloat16), ("fp16", torch.float16), ("fp32", torch.float32)):
+            out_t = turing_sage_attention(q_t, k_t, v_t, pv_quant="int8", smooth_v=True, out_dtype=req_dt)
+            self.assertEqual(out_t.dtype, exp_dt)
+            mt = _compute_sage_metrics(out_t, ref_t)
+            self.assertEqual(mt.non_finite, 0)
+            self.assertGreater(mt.cosine, 0.999)
+
+    def test_imma_pv_biased_v_smooth_v_cuts_quantization_error(self) -> None:
+        print("\n=== Biased-V DiT Distribution: smooth_v=False vs smooth_v=True (`pv_quant='int8'`) ===")
+        for d in (64, 128):
+            for causal in (False, True):
+                with self.subTest(D=d, causal=causal):
+                    b, h_q, h_kv, s = 1, 24, 8, 1024
+                    q = torch.randn(b, h_q, s, d, device=self.device, dtype=torch.bfloat16)
+                    k = torch.randn(b, h_kv, s, d, device=self.device, dtype=torch.bfloat16)
+                    v_ac = torch.randn(b, h_kv, s, d, device=self.device, dtype=torch.float32)
+                    v_bias = torch.randn(b, h_kv, 1, d, device=self.device, dtype=torch.float32) * 25.0
+                    v_bias[..., :8] = 55.0
+                    v_bias[..., 8:16] = -50.0
+                    v = (v_ac + v_bias).to(torch.bfloat16)
+
+                    ref = _fp32_sdpa_ref(q, k, v, is_causal=causal)
+                    out_fp16 = turing_sage_attention(q, k, v, is_causal=causal, pv_quant="fp16")
+                    out_un = turing_sage_attention(q, k, v, is_causal=causal, pv_quant="int8", smooth_v=False)
+                    out_sm = turing_sage_attention(q, k, v, is_causal=causal, pv_quant="int8", smooth_v=True)
+
+                    m_un = _compute_sage_metrics(out_un, ref)
+                    m_sm = _compute_sage_metrics(out_sm, ref)
+                    pv_un = _compute_sage_metrics(out_un, out_fp16)
+                    pv_sm = _compute_sage_metrics(out_sm, out_fp16)
+                    print(
+                        f"  D={d:3d} {'caus' if causal else 'full'} | "
+                        f"unsmooth: cos={m_un.cosine:.6f} pv_L1={pv_un.l1:.4e} pv_rf={pv_un.rel_frob:.4e} -> "
+                        f"smooth_v: cos={m_sm.cosine:.6f} pv_L1={pv_sm.l1:.4e} pv_rf={pv_sm.rel_frob:.4e}"
+                    )
+                    self.assertEqual(m_un.non_finite, 0)
+                    self.assertEqual(m_sm.non_finite, 0)
+                    self.assertGreater(m_sm.cosine, 0.9998)
+                    self.assertLess(pv_sm.l1, pv_un.l1 * 0.45, "smooth_v=True must substantially cut P@V L1 error")
+                    self.assertLess(pv_sm.rel_frob, pv_un.rel_frob * 0.45, "smooth_v=True must substantially cut P@V rel_frob")
+
+    def test_imma_pv_8e4_outliers_and_62076_video_dit_tails(self) -> None:
+        print("\n=== Full-IMMA P@V +/-8e4 Outliers & S=62,076 Video DiT Non-Aligned Tail Check ===")
+        for d in (64, 128):
+            for causal in (False, True):
+                s = 1029
+                q = torch.randn(1, 32, s, d, device=self.device, dtype=torch.bfloat16)
+                k = torch.randn(1, 8, s, d, device=self.device, dtype=torch.bfloat16)
+                v = torch.randn(1, 8, s, d, device=self.device, dtype=torch.bfloat16)
+                v[:, 0, s - 1, :16] = 8.0e4
+                v[:, 1, 3, :] = -8.0e4
+                v[:, 2, :, 0] = 8.0e4
+                ref = _fp32_sdpa_ref(q, k, v, is_causal=causal)
+                out = turing_sage_attention(q, k, v, is_causal=causal, pv_quant="int8", smooth_v=True)
+                m = _compute_sage_metrics(out, ref)
+                self.assertEqual(m.non_finite, 0)
+                self.assertGreater(m.cosine, 0.999)
+                self.assertLess(m.rel_frob, 0.025)
+
+        # Production 62,076-token Video DiT shape (B=1, H=56, S=62076, D=128) + >65,536 sequence check
+        with torch.no_grad():
+            s_dit = 62076
+            q62 = torch.randn(1, 56, s_dit, 128, device=self.device, dtype=torch.bfloat16)
+            k62 = torch.randn(1, 56, s_dit, 128, device=self.device, dtype=torch.bfloat16)
+            v62 = torch.randn(1, 56, s_dit, 128, device=self.device, dtype=torch.bfloat16)
+            out62 = turing_sage_attention(q62, k62, v62, is_causal=False, pv_quant="int8", smooth_v=True)
+            self.assertEqual(tuple(out62.shape), (1, 56, s_dit, 128))
+            self.assertEqual(int((~torch.isfinite(out62)).sum().item()), 0)
+
+            rows = torch.cat([
+                torch.arange(0, 32, device=self.device),
+                torch.arange(s_dit - 32, s_dit, device=self.device),
+            ])
+            qf = q62[:, :8, rows, :].float()
+            kf = k62[:, :8, :, :].float()
+            vf = v62[:, :8, :, :].float()
+            scores = torch.matmul(qf, kf.transpose(-2, -1)) * (1.0 / math.sqrt(128.0))
+            ref_slice = torch.matmul(torch.softmax(scores, dim=-1), vf)
+            m62 = _compute_sage_metrics(out62[:, :8, rows, :], ref_slice)
+            print(f"  [1,56,62076,128] pv=int8 head+tail slice: nf={m62.non_finite} cos={m62.cosine:.6f} rel_frob={m62.rel_frob:.5e}")
+            self.assertEqual(m62.non_finite, 0)
+            self.assertGreater(m62.cosine, 0.999)
+            del q62, k62, v62, out62, qf, kf, vf, scores, ref_slice
+            torch.cuda.empty_cache()
+
+            # S > 65,536 non-aligned check (S=65,540)
+            s_65k = 65540
+            q65 = torch.randn(1, 4, s_65k, 128, device=self.device, dtype=torch.bfloat16)
+            k65 = torch.randn(1, 4, s_65k, 128, device=self.device, dtype=torch.bfloat16)
+            v65 = torch.randn(1, 4, s_65k, 128, device=self.device, dtype=torch.bfloat16)
+            out65 = turing_sage_attention(q65, k65, v65, is_causal=True, pv_quant="int8", smooth_v=True)
+            self.assertEqual(int((~torch.isfinite(out65)).sum().item()), 0)
+            r65 = torch.arange(s_65k - 16, s_65k, device=self.device)
+            sc65 = torch.matmul(q65[:, :, r65, :].float(), k65.float().transpose(-2, -1)) * (1.0 / math.sqrt(128.0))
+            k_idx = torch.arange(s_65k, device=self.device).unsqueeze(0)
+            sc65 = sc65.masked_fill(~(k_idx <= r65.unsqueeze(1)), float("-inf"))
+            ref65 = torch.matmul(torch.softmax(sc65, dim=-1), v65.float())
+            m65 = _compute_sage_metrics(out65[:, :, r65, :], ref65)
+            self.assertGreater(m65.cosine, 0.999)
+            del q65, k65, v65, out65, sc65, ref65
+            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
