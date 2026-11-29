@@ -24,6 +24,8 @@ class TestPackagingAndHygiene(unittest.TestCase):
         self.assertIn("fp8_tc", carbons_kernels.KERNEL_MODULES)
         self.assertIn("mxfp4_tc", carbons_kernels.KERNEL_MODULES)
         self.assertIn("bf16_sdpa", carbons_kernels.KERNEL_MODULES)
+        self.assertIn("sage_sm75", carbons_kernels.KERNEL_MODULES)
+        self.assertIn("int8_tc", carbons_kernels.KERNEL_MODULES)
 
     def test_bf16_cuda_source_present(self) -> None:
         cu_path = ROOT / "carbons_kernels" / "bf16_tc" / "csrc" / "sm75_bf16_tc.cu"

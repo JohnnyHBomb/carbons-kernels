@@ -315,3 +315,41 @@ Pass #2 executes Backlog Ranks **#3** (Pass #2A: `sage_sm75` incremental `SageKV
 *\*Decode `S5a` baseline column shows `S5a_fp8_legacy_m64` (prior `mode="auto"` before `fused_rowscale` retune); paired speedups in parentheses use each rung's paired ABBA `AncS4` or `S5a` anchor (`benchmarks/bench_pass2_prefill.py`).*
 
 - **`fp8_tc(mode="auto")` Root-Cause Finding (`measured`):** Sweeping `M = 1..512` across 8 LLM/DiT shapes refuted switching `M=32` to `cublas` (`cublas` was `1.75×–3.38×` slower due to `5×` weight DRAM traffic vs `fused`'s `1×` FP8 read). The actual `M=32` dip came from redundant `1×32` BF16→FP16 micro-scaling inside every `BM=64` CTA (`173` CTAs on `N=11008`). Adding single-pass `mode="fused_rowscale"` (`< 4 µs` pack + `A_FP16` fused kernel) cut `M=32` projection latency **`1.32×–1.70×`**, dropping `M=32` `S5a` linears from `1.24 ms` to **`0.81 ms`** (`0.92 ms` standalone `S5a_fp8_w8a16`), beating `S4` at half the weight VRAM. Eliminating a `scale.numel() == 1: scale.item()` sync at `M=1` saved an additional `87–150 µs` on `M=1` decode.
+
+---
+
+## 9. Hill-Climbing Pass #3A & #3B — Full-`IMMA` Long-Sequence Video DiT & Direct INT8 Linears (200 W NVIDIA TITAN RTX, `SM 7.5`)
+
+Motivated by a live 50-step Video DiT inference profile (`168.1 s/step` on Turing RTX 8000 at Pass #2 `eb501a8`: `sage_sm75` at `B=1, H=56, S=62,076, D=128` = `119.8 s` [`70.2%`], streamed `int8 -> bf16` wrapper + `bf16_tc` linears = `38.8 s` [`22.8%`], `0.07 s` GPU idle), Pass #3 moves both remaining dominant stages onto Turing's 2×-rate **`IMMA.8816.S8.S8`** Tensor Core pipe with **`0` register spills (`STL=0, LDL=0, STACK=0`)** across all compiled kernels (`sage_sm75`: 98 kernels, `15/15` unit tests; `int8_tc`: 33 kernels, `9/9` unit tests).
+
+### 9.1 Pass #3A — Full-`IMMA` SageAttention-2 (`sage_sm75(pv_quant="int8", smooth_v=True)`, `B=1, H=56, D=128`, paired ABBA) — `measured`
+
+Key mechanisms: (1) L2 KV-head CTA grouping (`blockIdx.x` sweeps `Q`-blocks and GQA query heads per KV head before moving heads, recovering `47.3 -> 60.1 TFLOP/s` before touching MMA instructions) + boustrophedon ("snake") inter-wave KV traversal for `S > 16,384`; (2) single-instruction SFU `ex2.approx.ftz.f32` (`MUFU.EX2`) + `__any_sync` conditional `o_acc` rescale skipping (`>98%` of tiles at `S=62,076`); (3) per-KV-head `smooth_v` + tiled pre-transposed `V_int8_T` + per-row local-max INT8 `P` quantization via IEEE-754 `0x4B400000` full-rate `FFMA` (`0` quarter-rate `I2F`/`F2I` XU ops, `256 IMMA / 0 HMMA` in `D=128` mainloop).
+
+| Sequence Length `S` (`B=1, H=56, D=128`) | `bf16_sdpa(flash)` | Prior `sage_sm75` (`eb501a8`) | Pass #3A `pv="fp16"` (L2+EX2) | **Pass #3A `pv="int8"` (Full-`IMMA`)** | vs `flash` | vs `eb501a8` | Scratch VRAM (`fp16 -> int8`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `S = 4,096` | `27.60 ms` (`17.43 T`) | `10.43 ms` (`46.14 T`) | `8.37 ms` (`57.45 T`) | **`6.48 ms` (`74.21 T`)** | **`4.26×`** | **`1.61×`** | `168 -> 140 MiB` |
+| `S = 8,192` | `105.79 ms` (`18.19 T`) | `41.41 ms` (`46.47 T`) | `32.44 ms` (`59.32 T`) | **`24.55 ms` (`78.39 T`)** | **`4.31×`** | **`1.69×`** | `336 -> 280 MiB` |
+| `S = 16,384` | `408.36 ms` (`18.85 T`) | `164.17 ms` (`46.88 T`) | `122.73 ms` (`62.71 T`) | **`97.18 ms` (`79.20 T`)** | **`4.20×`** | **`1.69×`** | `672 -> 560 MiB` |
+| `S = 32,768` | `1,598.88 ms` (`19.25 T`) | `649.46 ms` (`47.40 T`) | `480.81 ms` (`64.03 T`) | **`394.77 ms` (`77.99 T`)** | **`4.05×`** | **`1.65×`** | `1,345 -> 1,121 MiB` |
+| **`S = 62,076` (Video DiT)** | `5,808.36 ms` (`19.02 T`) | `2,334.44 ms` (`47.33 T`) | `1,737.38 ms` (`63.59 T`) | **`1,554.81 ms` (`71.06 T`)** | **`3.74×`** | **`1.50×`** | `2,547 -> 2,123 MiB` (`-424 MiB`) |
+| **50-Call Video DiT Step (`S=62,076`)** | `290.42 s/step` | `116.72 s/step` | `86.87 s/step` | **`77.74 s/step`** | **`-212.68 s`** | **`-38.98 s`** | `-424 MiB` |
+
+- **Numerical Quality (`measured` vs IEEE FP32 SDPA):** `N(0,1)` `S=62,076` `cos = 0.999813`, `rel_frob = 1.93e-2` (`3.16×` tighter than fixed `127.0` tile `P` scaling); biased DiT `V` (`±50..55`) `cos = 0.999999` (`smooth_v=True` cuts isolated `P·V` L1 error `3.6×–6.6×`); adversarial `±8e4` BF16 outliers `0` non-finite (`cos = 0.999996–1.000000`). Causal GQA reaches **`84.80 TFLOP/s`** (`D=64`, `S=4096`) and **`66.15 TFLOP/s`** (`D=128`, `S=4096`).
+
+### 9.2 Pass #3B — Direct Per-Row INT8 Weight Linears (`carbons_kernels.int8_tc`, zero prepack, paired ABBA) — `measured`
+
+Replaces streamed `w_int8.to(bf16) -> turing_bf16_gemm -> * w_scale + bias` with zero-prepack `carbons_kernels.int8_tc.turing_int8_rowwise_linear` (`mode="auto"`: lossless SWAR `LOP3+PRMT+HADD2` `w8a16_hmma` for `M <= 16` / precision-critical modulation; outlier-safe dynamic rowwise `w8a8_imma` on 2×-rate `IMMA.8816.S8.S8` for `M > 16`; shared `quantize_bf16_to_int8_rowscale` across Q/K/V and Gate/Up):
+
+| Workload / Shape | Streamed `int8->bf16_tc` Baseline | **`int8_tc` (`mode="auto"` / `prequant_x`)** | Speedup | Effective TOPS | Peak Workspace VRAM Delta |
+|---|---:|---:|---:|---:|---:|
+| Video DiT `M=62,076`, `5376×5376` | `70.75 ms` | **`36.71 ms`** (`35.08 ms` preq) | **`1.94×` (`2.02×`)** | `97.8` (`102.3`) | `2,659 -> 1,050 MiB` (`-1.57 GiB`) |
+| Video DiT `M=62,076`, `14336×5376` | `193.09 ms` | **`94.35 ms`** | **`2.05×`** | **`101.4`** | `6,026 -> 2,268 MiB` (`-3.67 GiB`) |
+| Video DiT `M=62,076`, `5376×14336` | `184.70 ms` | **`91.56 ms`** (`88.92 ms` preq) | **`2.02×` (`2.08×`)** | **`104.5` (`107.6`)** | `3,905 -> 1,580 MiB` (`-2.27 GiB`) |
+| Video DiT `M=62,076`, `16384×4096` | `176.28 ms` | **`86.94 ms`** | **`2.03×`** | `95.8` | `6,561 -> 2,471 MiB` (`-3.99 GiB`) |
+| Video DiT `M=4,300`, `5376×14336` | `14.45 ms` | **`6.04 ms`** (`6.00 ms` preq) | **`2.39×` (`2.41×`)** | **`109.7` (`110.5`)** | `546 -> 191 MiB` |
+| DiT AdaLN `M=1`, `80640×1024` (`w8a16_hmma`) | `1.735 ms` | **`0.229 ms`** (`cos = 0.999999`) | **`7.63×`** | — | `317 -> 0.2 MiB` |
+| LLM Decode `M=1..32`, `4096²` / `11008×4096` | `0.368–0.949 ms` | **`0.067–0.149 ms`** | **`4.61×–6.76×`** | — | `64–174 -> 0.1–2.1 MiB` |
+| **Dual-Stream DiT Block Linears (`M=62,076` + `M=4,300` + `AdaLN`)** | **`733.87 ms`** | **`358.12 ms`** | **`2.05×`** | — | **`-3.99 GiB` peak** |
+
+- **Combined Pass #3A + #3B End-to-End Video DiT Step Projection (`estimate` from measured Pass #2 profile + measured Pass #3A/3B deltas):** Applying both `sage_sm75(pv_quant="int8", smooth_v=True)` (`-38.98 s/step` on 50× `S=62,076` calls) and `int8_tc` (`38.80 -> 18.93 s/step`, `-19.87 s/step`) projects cutting a `168.1 s/step` Turing RTX 8000 denoising step down to **`~109 s/step`** (**`~1.54×` end-to-end step speedup**, saving **`~49 min`** across a 50-step video render while reducing peak workspace VRAM by **`~4.4 GiB`**).

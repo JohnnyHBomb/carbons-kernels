@@ -8,6 +8,7 @@ KERNEL_MODULES = (
     "mxfp4_tc",
     "bf16_sdpa",
     "sage_sm75",
+    "int8_tc",
 )
 
 __all__ = ["__version__", "KERNEL_MODULES"]
