@@ -276,3 +276,42 @@ Pass #1 executes Backlog Ranks **#1**, **#2**, and **#5** above plus lifting the
 | `S=4096` | **`L4b_fp8_shared_lora`** | **`104.036`** | — | **`1.01×`** | **`174`** | `1093.2` | `1.00000` | `0.99946` | `3.92e-2` | `0` | `53.44` | `6.05` | `20.73` | `4.98` | **`13.33`** | `2.36` |
 
 *\*Decomposition note (`measured` + `inferred`): When the separate breakdown pass (`recorder != None`) times base linears and LoRA separately, standalone `turing_bf16_lora_adapter` already cuts `LoRA` from `12.98 ms` to `7.03 ms` (`-5.95 ms` at `S=2048`, as seen in `L4b`, `measured`); when uninstrumented `L2d_shared_lora` runs fused `TuringBF16FrozenLoRAFunction`, sharing `(x_fp16, s_x)` and `(dy_fp16, s_dy)` plus fused Base+LoRA epilogues saves an additional **`-3.93 ms`** (`47.360 -> 37.482 ms` = **`-9.88 ms` total**, reducing effective LoRA overhead from `12.98 ms` to `3.10 ms` [`4.19×` faster], `inferred` from `L2d` vs `L2a`/`L4b` deltas), at the cost of `+136 MiB` (`404.6 -> 540.8 MiB` at `S=2048`, `measured`) to keep `(x_fp16, s_x)` live across backward for `dLoRA_A`.*
+
+---
+
+## 8. Hill-Climbing Pass #2A & #2B — Before/After Results (200 W NVIDIA TITAN RTX, `SM 7.5`)
+
+Pass #2 executes Backlog Ranks **#3** (Pass #2A: `sage_sm75` incremental `SageKVCache` + GQA-grouped Split-KV decode + `mxfp4_tc` fused QKV & in-register SwiGLU, `benchmarks/bench_pass2_decode.py`) and **#4** (Pass #2B: `bf16_tc` / `fp8_tc` single-pass fused `RMSNorm`/`Residual+RMSNorm`/`Transpose`/`SwiGLU` + `2^E` packing, shared pre-packed `x` linears, and `fp8_tc(mode="auto")` `fused_rowscale` retune, `benchmarks/bench_pass2_prefill.py`). All modified extensions pass offline `cuobjdump --dump-sass` with **`STL=0, LDL=0, STACK=0`** (`measured`: `sage_sm75` 74 kernels, `mxfp4_tc` 77 kernels, `bf16_tc` 57 kernels, `fp8_tc` 57 kernels, `bf16_sdpa` 36 kernels) and `0` non-finite outputs across `±8e4` outliers and `>65,536` dimensions.
+
+### 8.1 Pass #2A — Workload B Autoregressive Decode (`GQA 32/8`, `4096/11008`, `S_q=1`, paired ABBA `n=25`) — `measured`
+
+| Shape (`M, S_kv`) | `S0_stock_bf16` (ms) | `S5b_mxfp4_imma` (ms / `ActMiB`) | **`P2_fused_qkv_swiglu` (ms / `ActMiB`)** | vs Paired `S5b` | vs `S0` | `Attn` (`S5b -> P2`, ms) | Persistent `KVMiB` (`BF16 -> Sage`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `M=1, S_kv=2048` | `1.546` | `0.841` (`6.29`) | **`0.646` (`0.29`)** | **`1.30×`** | **`2.39×`** | `0.192 -> 0.044` (`4.36×`) | `8.0 -> 6.1` (`-24.2%`) |
+| `M=8, S_kv=2048` | `7.731` | `1.284` (`50.34`) | **`0.721` (`1.40`)** | **`1.81×`** | **`10.73×`** | `0.655 -> 0.112` (`5.85×`) | `64.0 -> 48.5` (`-24.2%`) |
+| `M=32, S_kv=2048` | `18.269` | `3.383` (`201.36`) | **`1.098` (`5.61`)** | **`2.97×`** | **`16.65×`** | `2.411 -> 0.395` (`6.10×`) | `256.0 -> 194.1` (`-24.2%`) |
+| `M=1, S_kv=4096` | `2.041` | `0.889` (`12.29`) | **`0.641` (`0.29`)** | **`1.46×`** | **`3.18×`** | `0.300 -> 0.054` (`5.56×`) | `16.0 -> 12.1` (`-24.2%`) |
+| `M=8, S_kv=4096` | `11.899` | `1.921` (`98.35`) | **`0.797` (`1.40`)** | **`2.40×`** | **`14.93×`** | `1.239 -> 0.196` (`6.32×`) | `128.0 -> 97.0` (`-24.2%`) |
+| `M=32, S_kv=4096` | `35.030` | `5.938` (`393.39`) | **`1.436` (`5.61`)** | **`3.87×`** | **`24.40×`** | `4.726 -> 0.750` (`6.30×`) | `512.0 -> 388.1` (`-24.2%`) |
+
+- **Effective Memory Bandwidth (`measured`):** At `M=32, S_kv=4096, D=128`, GQA-grouped Split-KV decode reads `388.1 MiB` of cached KV in `0.748 ms` (**`~544 GB/s`**, `87.2%` of TITAN RTX's `624 GB/s` GDDR6 peak).
+- **Frozen-Prefill `smooth_k` Invariance (`measured`):** `SageKVCache(smooth_k=True)` freezes the prefill channel mean `μ_0` so softmax shift invariance remains exact across arbitrary decode horizons (`cos = 0.999907`, `rel_frob = 1.365e-2` under `+3σ` drift on `±18` biased-$K$, `3.54×` lower error than `smooth_k=False` and `6.95×` lower than naive running-mean).
+
+### 8.2 Pass #2B — Workload A Video DiT, Workload B Prefill, & `fp8_tc(auto)` Retune (`include_bwd=False`, paired ABBA) — `measured`
+
+| Workload & Shape | `S4_woven_bf16` (ms / `ActMiB`) | **`S4_pass2_shared_x`** (ms / `ActMiB`) | **`S4_pass2_fused`** (ms / `ActMiB`) | `S5a_fp8_w8a16` (ms) | **`S5a_pass2_fused`** (ms, `WtMiB`) | `maxDiff` vs Base |
+|---|---:|---:|---:|---:|---:|---:|
+| DiT `H24_3072 S=2048` | `12.274` (`348`) | `11.370` (`216`, `1.082×`) | **`11.037`** (`264`, **`1.130×`**) | `12.633` | **`11.792`** (`1.071×`, `144`) | `0.00e+00` |
+| DiT `H24_3072 S=4096` | `26.615` (`696`) | `24.907` (`432`, `1.080×`) | **`24.343`** (`528`, **`1.119×`**) | `26.828` | **`25.055`** (`1.071×`, `144`) | `0.00e+00` |
+| DiT `H24_3072 S=8192` | `62.457` (`1392`) | `59.471` (**`864`**, `1.063×`) | **`58.963`** (`1056`, **`1.085×`**) | `62.105` | **`59.140`** (`1.050×`, `144`) | `0.00e+00` |
+| DiT `H32_4096 S=2048` | `16.226` (`380`) | `15.172` (`206`, `1.080×`) | **`14.830`** (`247`, **`1.121×`**) | `16.840` | **`15.798`** (`1.066×`, `193`) | `0.00e+00` |
+| DiT `H32_4096 S=4096` | `36.022` (`760`) | `34.275` (`408`, `1.068×`) | **`33.106`** (`494`, **`1.117×`**) | `36.385` | **`34.279`** (`1.061×`, `193`) | `0.00e+00` |
+| DiT `H32_4096 S=8192` | `84.567` (`1520`) | `81.495` (**`816`**, `1.046×`) | **`80.598`** (`988`, **`1.072×`**) | `84.347` | **`80.977`** (`1.042×`, `193`) | `0.00e+00` |
+| LLM Prefill `S=2048` | `14.113` (`344`) | `13.062` (`206`, `1.085×`) | **`12.822`** (`247`, **`1.125×`**) | `14.549` | **`13.689`** (`1.063×`, `169`) | `0.00e+00` |
+| LLM Prefill `S=4096` | `29.872` (`688`) | `27.752` (`408`, `1.086×`) | **`27.421`** (`494`, **`1.113×`**) | `29.793` | **`28.154`** (`1.058×`, `169`) | `0.00e+00` |
+| LLM Decode `M=1` (`2k`) | `0.960` | `0.946` (`1.039×`) | **`0.886`** (`1.104×`) | `0.942`* | **`0.868`** (`1.137×` vs `S4`) | `0.00e+00` |
+| LLM Decode `M=32` (`2k`) | `3.373` (`Lin=0.96`) | `3.284` (`1.018×`) | **`3.285`** (`Lin=0.89`) | `3.615`* (`Lin=1.24`) | **`3.291`** (`Lin=0.81`, `1.098×` vs leg) | `1.56e-02` |
+
+*\*Decode `S5a` baseline column shows `S5a_fp8_legacy_m64` (prior `mode="auto"` before `fused_rowscale` retune); paired speedups in parentheses use each rung's paired ABBA `AncS4` or `S5a` anchor (`benchmarks/bench_pass2_prefill.py`).*
+
+- **`fp8_tc(mode="auto")` Root-Cause Finding (`measured`):** Sweeping `M = 1..512` across 8 LLM/DiT shapes refuted switching `M=32` to `cublas` (`cublas` was `1.75×–3.38×` slower due to `5×` weight DRAM traffic vs `fused`'s `1×` FP8 read). The actual `M=32` dip came from redundant `1×32` BF16→FP16 micro-scaling inside every `BM=64` CTA (`173` CTAs on `N=11008`). Adding single-pass `mode="fused_rowscale"` (`< 4 µs` pack + `A_FP16` fused kernel) cut `M=32` projection latency **`1.32×–1.70×`**, dropping `M=32` `S5a` linears from `1.24 ms` to **`0.81 ms`** (`0.92 ms` standalone `S5a_fp8_w8a16`), beating `S4` at half the weight VRAM. Eliminating a `scale.numel() == 1: scale.item()` sync at `M=1` saved an additional `87–150 µs` on `M=1` decode.
