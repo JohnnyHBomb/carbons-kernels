@@ -13,12 +13,16 @@ from carbons_kernels.common.sass_audit import audit_so_file, find_cuobjdump
 from carbons_kernels.fp8_tc import (
     TuringFP8FrozenLinearFunction,
     TuringFP8Linear,
+    concat_fp8_linear_weights,
     load_extension,
     quantize_fp8_block128,
     quantize_fp8_per_channel,
     quantize_fp8_per_tensor,
     turing_fp8_block128_gemm,
+    turing_fp8_gate_up_swiglu_pack_prepacked_x,
     turing_fp8_gemm,
+    turing_fp8_linear_prepacked_x,
+    turing_fp8_qkv_prepacked_x,
     unpack_fp8_to_fp16,
 )
 
@@ -113,6 +117,10 @@ class TestFP8CpuAndSass(unittest.TestCase):
         self.assertTrue(callable(load_extension))
         self.assertTrue(callable(turing_fp8_gemm))
         self.assertTrue(callable(turing_fp8_block128_gemm))
+        self.assertTrue(callable(turing_fp8_linear_prepacked_x))
+        self.assertTrue(callable(concat_fp8_linear_weights))
+        self.assertTrue(callable(turing_fp8_qkv_prepacked_x))
+        self.assertTrue(callable(turing_fp8_gate_up_swiglu_pack_prepacked_x))
         self.assertTrue(issubclass(TuringFP8Linear, nn.Module))
         self.assertTrue(issubclass(TuringFP8FrozenLinearFunction, torch.autograd.Function))
 
@@ -424,6 +432,149 @@ class TestFP8GpuParity(unittest.TestCase):
             pm_l = compute_parity(out_l, ref_long)
             self.assertEqual(pm_l.non_finite, 0)
             self.assertLess(pm_l.rel_frob, 5e-3)
+
+    def test_prepacked_x_linear_qkv_gate_up_and_s5a_block_parity(self) -> None:
+        from carbons_kernels.bf16_sdpa import turing_bf16_rmsnorm, turing_bf16_rope, turing_bf16_swiglu
+        from carbons_kernels.bf16_tc import (
+            fused_residual_rmsnorm_pack_bf16,
+            fused_rmsnorm_pack_bf16,
+            fused_swiglu_pack_bf16,
+            fused_transpose_bhsd_pack_bf16,
+            pack_bf16_rowscale,
+        )
+        from carbons_kernels.sage_sm75 import turing_sage_attention
+
+        # 1. Granularity + bias + residual + ±8e4 outliers + >65,536 dims on turing_fp8_linear_prepacked_x
+        x_spike = torch.randn(2, 64, 512, device=self.device, dtype=torch.bfloat16)
+        x_spike[0, 3, :8] = 8.0e4
+        x_spike[1, 11, :8] = -8.0e4
+        x_fp16, s_x = pack_bf16_rowscale(x_spike)
+        base = nn.Linear(512, 768, bias=True, device=self.device, dtype=torch.bfloat16)
+        res = torch.randn(2, 64, 768, device=self.device, dtype=torch.bfloat16)
+
+        for gran in ("per_tensor", "per_channel", "group128", "block128"):
+            for mode in ("fused", "fused_rowscale", "cublas", "auto"):
+                if mode == "fused_rowscale" and gran in ("group128", "block128"):
+                    continue
+                with self.subTest(gran=gran, mode=mode):
+                    mod = TuringFP8Linear.from_linear(
+                        base, scale_granularity=gran, act_quant="none", mode=mode, out_dtype="bf16"
+                    )
+                    ref_y = mod(x_spike) + res
+                    got_y = mod.forward_prepacked_x(x_fp16, s_x, residual=res)
+                    pm = compute_parity(got_y, ref_y)
+                    self.assertEqual(pm.non_finite, 0)
+                    self.assertLess(pm.rel_frob, 5e-4)
+                    if mode in ("cublas", "fused_rowscale", "auto") and gran in ("per_tensor", "per_channel"):
+                        self.assertTrue(torch.equal(got_y, ref_y))
+
+        # 1b. Decode M in (1, 16, 32) fused_rowscale + residual parity (covers split_k > 1 and BM=64)
+        for m_dec in (1, 16, 32):
+            xd = torch.randn(m_dec, 512, device=self.device, dtype=torch.bfloat16)
+            xd[0, :8] = 8.0e4
+            rd = torch.randn(m_dec, 768, device=self.device, dtype=torch.bfloat16)
+            xd_fp16, sd_x = pack_bf16_rowscale(xd)
+            mod_auto = TuringFP8Linear.from_linear(
+                base, scale_granularity="per_channel", act_quant="none", mode="auto", out_dtype="bf16"
+            )
+            y_unfused = mod_auto(xd) + rd
+            y_res_bf16 = mod_auto(xd, residual=rd)
+            self.assertTrue(torch.equal(y_res_bf16, y_unfused))
+            y_px = mod_auto.forward_prepacked_x(xd_fp16, sd_x, residual=rd)
+            pm_d = compute_parity(y_px, y_unfused)
+            self.assertEqual(pm_d.non_finite, 0)
+            self.assertLess(pm_d.rel_frob, 5e-4)
+            if m_dec == 32:
+                self.assertTrue(torch.equal(y_px, y_unfused))
+
+        # 2. >65,536 wide & long prepacked_x checks
+        xw_fp16, sw_x = pack_bf16_rowscale(torch.randn(1, 1024, device=self.device, dtype=torch.bfloat16))
+        ww_q, sww = quantize_fp8_per_channel(torch.randn(80640, 1024, device=self.device) * (1.0 / 32.0), dim=1)
+        yw = turing_fp8_linear_prepacked_x(xw_fp16, sw_x, ww_q, sww, mode="auto", out_dtype="bf16")
+        self.assertEqual(yw.shape, (1, 80640))
+        self.assertEqual(int((~torch.isfinite(yw.float())).sum().item()), 0)
+        del xw_fp16, ww_q, yw
+        torch.cuda.empty_cache()
+
+        xl_fp16, sl_x = pack_bf16_rowscale(torch.randn(80000, 1024, device=self.device, dtype=torch.bfloat16))
+        wl_q, swl = quantize_fp8_per_channel(torch.randn(1024, 1024, device=self.device) * (1.0 / 32.0), dim=1)
+        yl = turing_fp8_linear_prepacked_x(xl_fp16, sl_x, wl_q, swl, mode="cublas", out_dtype="bf16")
+        self.assertEqual(yl.shape, (80000, 1024))
+        self.assertEqual(int((~torch.isfinite(yl.float())).sum().item()), 0)
+        del xl_fp16, wl_q, yl
+        torch.cuda.empty_cache()
+
+        # 3. Full S5a_fp8_w8a16 block parity (unfused S5a vs shared-x vs fused QKV + GateUp)
+        bsz, s_len, h_q, h_kv, d, mlp = 1, 512, 32, 8, 128, 11008
+        hidden = h_q * d
+        x = torch.randn(bsz, s_len, hidden, device=self.device, dtype=torch.bfloat16)
+        x[:, 5, :16] = 8.0e4
+        w_n1 = torch.ones(hidden, device=self.device, dtype=torch.bfloat16)
+        w_n2 = torch.ones(hidden, device=self.device, dtype=torch.bfloat16)
+        angles = torch.randn(s_len, d, device=self.device, dtype=torch.float32)
+        cos = torch.cos(angles).to(torch.bfloat16).contiguous()
+        sin = torch.sin(angles).to(torch.bfloat16).contiguous()
+
+        def _mk_fp8(n_out: int, k_in: int) -> TuringFP8Linear:
+            w = (torch.randn(n_out, k_in, device=self.device, dtype=torch.float32) * (1.0 / (k_in**0.5))).to(
+                torch.bfloat16
+            )
+            wq, sw = quantize_fp8_per_channel(w, fp8_dtype=torch.float8_e4m3fn, dim=1)
+            return TuringFP8Linear(k_in, n_out, wq, sw, scale_granularity="per_channel", act_quant="none", mode="auto", out_dtype="bf16")
+
+        m_q = _mk_fp8(h_q * d, hidden)
+        m_k = _mk_fp8(h_kv * d, hidden)
+        m_v = _mk_fp8(h_kv * d, hidden)
+        m_o = _mk_fp8(hidden, h_q * d)
+        m_gate = _mk_fp8(mlp, hidden)
+        m_up = _mk_fp8(mlp, hidden)
+        m_down = _mk_fp8(hidden, mlp)
+
+        h1 = turing_bf16_rmsnorm(x, w_n1, 1e-6)
+        q0 = m_q(h1).view(bsz, s_len, h_q, d).transpose(1, 2)
+        k0 = m_k(h1).view(bsz, s_len, h_kv, d).transpose(1, 2)
+        v0 = m_v(h1).view(bsz, s_len, h_kv, d).transpose(1, 2)
+        attn0 = turing_sage_attention(turing_bf16_rope(q0, cos, sin), turing_bf16_rope(k0, cos, sin), v0, is_causal=True, smooth_k=True)
+        res0 = x + m_o(attn0.transpose(1, 2).contiguous().view(bsz, s_len, hidden))
+        h2 = turing_bf16_rmsnorm(res0, w_n2, 1e-6)
+        out_s5a = res0 + m_down(turing_bf16_swiglu(m_gate(h2), m_up(h2)))
+
+        # Shared-x (bit-exact with cublas S5a at S=512!)
+        x1_fp16, s_x1 = fused_rmsnorm_pack_bf16(x, w_n1, 1e-6)
+        q1 = m_q.forward_prepacked_x(x1_fp16, s_x1).view(bsz, s_len, h_q, d).transpose(1, 2)
+        k1 = m_k.forward_prepacked_x(x1_fp16, s_x1).view(bsz, s_len, h_kv, d).transpose(1, 2)
+        v1 = m_v.forward_prepacked_x(x1_fp16, s_x1).view(bsz, s_len, h_kv, d).transpose(1, 2)
+        attn1 = turing_sage_attention(turing_bf16_rope(q1, cos, sin), turing_bf16_rope(k1, cos, sin), v1, is_causal=True, smooth_k=True)
+        attn_fp16, s_attn = fused_transpose_bhsd_pack_bf16(attn1)
+        res1 = m_o.forward_prepacked_x(attn_fp16, s_attn, residual=x)
+        x2_fp16, s_x2 = fused_rmsnorm_pack_bf16(res1, w_n2, 1e-6)
+        mlp_fp16, s_mlp = fused_swiglu_pack_bf16(
+            m_gate.forward_prepacked_x(x2_fp16, s_x2),
+            m_up.forward_prepacked_x(x2_fp16, s_x2),
+        )
+        out_shared = m_down.forward_prepacked_x(mlp_fp16, s_mlp, residual=res1)
+        self.assertTrue(torch.equal(out_shared, out_s5a))
+
+        # Fused QKV + Gate-Up-SwiGLU-Pack
+        m_qkv = concat_fp8_linear_weights([m_q, m_k, m_v])
+        m_gu = concat_fp8_linear_weights([m_gate, m_up])
+        qf, kf, vf = turing_fp8_qkv_prepacked_x(x1_fp16, s_x1, m_qkv, (h_q * d, h_kv * d, h_kv * d))
+        attn2 = turing_sage_attention(
+            turing_bf16_rope(qf.view(bsz, s_len, h_q, d).transpose(1, 2), cos, sin),
+            turing_bf16_rope(kf.view(bsz, s_len, h_kv, d).transpose(1, 2), cos, sin),
+            vf.view(bsz, s_len, h_kv, d).transpose(1, 2),
+            is_causal=True,
+            smooth_k=True,
+        )
+        attn2_fp16, s_attn2 = fused_transpose_bhsd_pack_bf16(attn2)
+        o2 = m_o.forward_prepacked_x(attn2_fp16, s_attn2)
+        res2, x2b_fp16, s_x2b = fused_residual_rmsnorm_pack_bf16(x, o2, w_n2, 1e-6)
+        mlp2_fp16, s_mlp2 = turing_fp8_gate_up_swiglu_pack_prepacked_x(x2b_fp16, s_x2b, m_gu)
+        out_fused = m_down.forward_prepacked_x(mlp2_fp16, s_mlp2, residual=res2)
+
+        pm_fused = compute_parity(out_fused, out_s5a)
+        self.assertEqual(pm_fused.non_finite, 0)
+        self.assertLess(pm_fused.rel_frob, 5e-4)
 
 
 if __name__ == "__main__":

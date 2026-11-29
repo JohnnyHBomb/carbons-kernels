@@ -1841,6 +1841,1132 @@ std::tuple<torch::Tensor, torch::Tensor> quantize_lora_rowscale_padded(
     return {fp16_t, scales_t};
 }
 
+// ============================================================================
+// Pass #2B: Fused Prologue/Activation 2^E Row-Pack & Prepacked-X Linear Kernels
+// ============================================================================
+
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
+    __nv_bfloat16 b = __float2bfloat16_rn(v);
+    return *reinterpret_cast<uint16_t*>(&b);
+}
+
+__device__ __forceinline__ Bf16Vec8 pack_f32x8_to_bf16(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7) {
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(v0, v1);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(v2, v3);
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(v4, v5);
+    __nv_bfloat162 b3 = __floats2bfloat162_rn(v6, v7);
+    uint4 raw;
+    raw.x = *reinterpret_cast<uint32_t*>(&b0);
+    raw.y = *reinterpret_cast<uint32_t*>(&b1);
+    raw.z = *reinterpret_cast<uint32_t*>(&b2);
+    raw.w = *reinterpret_cast<uint32_t*>(&b3);
+    Bf16Vec8 out;
+    *reinterpret_cast<uint4*>(&out) = raw;
+    return out;
+}
+
+__device__ __forceinline__ float silu_f32(float x) {
+    return x / (1.0f + __expf(-x));
+}
+
+__device__ __forceinline__ float round_f32_via_bf16(float v) {
+    return bf16_bits_to_f32(f32_to_bf16_bits(v));
+}
+
+__global__ __launch_bounds__(256) void fused_rmsnorm_pack_bf16_vec8_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t rows,
+    int64_t cols,
+    float eps) {
+
+    __shared__ float warp_sum[8];
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_rstd;
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const uint16_t* rx = x + row * cols;
+    half* r_out = out_fp16 + row * cols;
+
+    float sum_sq = 0.0f;
+    if (cols <= 8192) {
+        Bf16Vec8 x_regs[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                x_regs[p] = *reinterpret_cast<const Bf16Vec8*>(rx + c);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float v = bf16_bits_to_f32(x_regs[p].u[i]);
+                    sum_sq = fmaf(v, v, sum_sq);
+                }
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+        }
+        if ((tid & 31) == 0) warp_sum[tid >> 5] = sum_sq;
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total += warp_sum[w];
+            s_rstd = rsqrtf(total / static_cast<float>(cols) + eps);
+        }
+        __syncthreads();
+        const float rstd = s_rstd;
+
+        uint16_t m = 0u;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                uint4 w_raw = __ldg(reinterpret_cast<const uint4*>(weight + c));
+                Bf16Vec8 wv;
+                *reinterpret_cast<uint4*>(&wv) = w_raw;
+                Bf16Vec8 hv = pack_f32x8_to_bf16(
+                    bf16_bits_to_f32(x_regs[p].u[0]) * rstd * bf16_bits_to_f32(wv.u[0]),
+                    bf16_bits_to_f32(x_regs[p].u[1]) * rstd * bf16_bits_to_f32(wv.u[1]),
+                    bf16_bits_to_f32(x_regs[p].u[2]) * rstd * bf16_bits_to_f32(wv.u[2]),
+                    bf16_bits_to_f32(x_regs[p].u[3]) * rstd * bf16_bits_to_f32(wv.u[3]),
+                    bf16_bits_to_f32(x_regs[p].u[4]) * rstd * bf16_bits_to_f32(wv.u[4]),
+                    bf16_bits_to_f32(x_regs[p].u[5]) * rstd * bf16_bits_to_f32(wv.u[5]),
+                    bf16_bits_to_f32(x_regs[p].u[6]) * rstd * bf16_bits_to_f32(wv.u[6]),
+                    bf16_bits_to_f32(x_regs[p].u[7]) * rstd * bf16_bits_to_f32(wv.u[7]));
+                x_regs[p] = hv;
+                m = max(m, vec8_max_abs(hv));
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        }
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(x_regs[p], inv_s);
+            }
+        }
+    } else {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 xv = *reinterpret_cast<const Bf16Vec8*>(rx + c);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = bf16_bits_to_f32(xv.u[i]);
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+        }
+        if ((tid & 31) == 0) warp_sum[tid >> 5] = sum_sq;
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total += warp_sum[w];
+            s_rstd = rsqrtf(total / static_cast<float>(cols) + eps);
+        }
+        __syncthreads();
+        const float rstd = s_rstd;
+
+        uint16_t m = 0u;
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 xv = *reinterpret_cast<const Bf16Vec8*>(rx + c);
+            Bf16Vec8 wv = *reinterpret_cast<const Bf16Vec8*>(weight + c);
+            Bf16Vec8 hv = pack_f32x8_to_bf16(
+                bf16_bits_to_f32(xv.u[0]) * rstd * bf16_bits_to_f32(wv.u[0]),
+                bf16_bits_to_f32(xv.u[1]) * rstd * bf16_bits_to_f32(wv.u[1]),
+                bf16_bits_to_f32(xv.u[2]) * rstd * bf16_bits_to_f32(wv.u[2]),
+                bf16_bits_to_f32(xv.u[3]) * rstd * bf16_bits_to_f32(wv.u[3]),
+                bf16_bits_to_f32(xv.u[4]) * rstd * bf16_bits_to_f32(wv.u[4]),
+                bf16_bits_to_f32(xv.u[5]) * rstd * bf16_bits_to_f32(wv.u[5]),
+                bf16_bits_to_f32(xv.u[6]) * rstd * bf16_bits_to_f32(wv.u[6]),
+                bf16_bits_to_f32(xv.u[7]) * rstd * bf16_bits_to_f32(wv.u[7]));
+            m = max(m, vec8_max_abs(hv));
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        }
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 xv = *reinterpret_cast<const Bf16Vec8*>(rx + c);
+            Bf16Vec8 wv = *reinterpret_cast<const Bf16Vec8*>(weight + c);
+            Bf16Vec8 hv = pack_f32x8_to_bf16(
+                bf16_bits_to_f32(xv.u[0]) * rstd * bf16_bits_to_f32(wv.u[0]),
+                bf16_bits_to_f32(xv.u[1]) * rstd * bf16_bits_to_f32(wv.u[1]),
+                bf16_bits_to_f32(xv.u[2]) * rstd * bf16_bits_to_f32(wv.u[2]),
+                bf16_bits_to_f32(xv.u[3]) * rstd * bf16_bits_to_f32(wv.u[3]),
+                bf16_bits_to_f32(xv.u[4]) * rstd * bf16_bits_to_f32(wv.u[4]),
+                bf16_bits_to_f32(xv.u[5]) * rstd * bf16_bits_to_f32(wv.u[5]),
+                bf16_bits_to_f32(xv.u[6]) * rstd * bf16_bits_to_f32(wv.u[6]),
+                bf16_bits_to_f32(xv.u[7]) * rstd * bf16_bits_to_f32(wv.u[7]));
+            *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(hv, inv_s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void fused_rmsnorm_pack_bf16_scalar_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ weight,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t rows,
+    int64_t cols,
+    float eps) {
+
+    __shared__ float warp_sum[8];
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_rstd;
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const uint16_t* rx = x + row * cols;
+    half* r_out = out_fp16 + row * cols;
+
+    float sum_sq = 0.0f;
+    for (int64_t c = tid; c < cols; c += 256) {
+        float v = bf16_bits_to_f32(rx[c]);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = sum_sq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += warp_sum[w];
+        s_rstd = rsqrtf(total / static_cast<float>(cols) + eps);
+    }
+    __syncthreads();
+    const float rstd = s_rstd;
+
+    uint16_t m = 0u;
+    for (int64_t c = tid; c < cols; c += 256) {
+        uint16_t h = f32_to_bf16_bits(bf16_bits_to_f32(rx[c]) * rstd * bf16_bits_to_f32(weight[c]));
+        m = max(m, static_cast<uint16_t>(h & 0x7FFFu));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    for (int64_t c = tid; c < cols; c += 256) {
+        uint16_t h = f32_to_bf16_bits(bf16_bits_to_f32(rx[c]) * rstd * bf16_bits_to_f32(weight[c]));
+        r_out[c] = __float2half_rn(bf16_bits_to_f32(h) * inv_s);
+    }
+}
+
+__global__ __launch_bounds__(256) void fused_residual_rmsnorm_pack_bf16_vec8_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ delta,
+    const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ res_out,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t rows,
+    int64_t cols,
+    float eps) {
+
+    __shared__ float warp_sum[8];
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_rstd;
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const uint16_t* rx = x + row * cols;
+    const uint16_t* rd = delta + row * cols;
+    uint16_t* rres = res_out + row * cols;
+    half* r_out = out_fp16 + row * cols;
+
+    float sum_sq = 0.0f;
+    if (cols <= 8192) {
+        Bf16Vec8 res_regs[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                Bf16Vec8 xv = *reinterpret_cast<const Bf16Vec8*>(rx + c);
+                Bf16Vec8 dv = *reinterpret_cast<const Bf16Vec8*>(rd + c);
+                Bf16Vec8 rv = pack_f32x8_to_bf16(
+                    bf16_bits_to_f32(xv.u[0]) + bf16_bits_to_f32(dv.u[0]),
+                    bf16_bits_to_f32(xv.u[1]) + bf16_bits_to_f32(dv.u[1]),
+                    bf16_bits_to_f32(xv.u[2]) + bf16_bits_to_f32(dv.u[2]),
+                    bf16_bits_to_f32(xv.u[3]) + bf16_bits_to_f32(dv.u[3]),
+                    bf16_bits_to_f32(xv.u[4]) + bf16_bits_to_f32(dv.u[4]),
+                    bf16_bits_to_f32(xv.u[5]) + bf16_bits_to_f32(dv.u[5]),
+                    bf16_bits_to_f32(xv.u[6]) + bf16_bits_to_f32(dv.u[6]),
+                    bf16_bits_to_f32(xv.u[7]) + bf16_bits_to_f32(dv.u[7]));
+                *reinterpret_cast<Bf16Vec8*>(rres + c) = rv;
+                res_regs[p] = rv;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float v = bf16_bits_to_f32(rv.u[i]);
+                    sum_sq = fmaf(v, v, sum_sq);
+                }
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+        }
+        if ((tid & 31) == 0) warp_sum[tid >> 5] = sum_sq;
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total += warp_sum[w];
+            s_rstd = rsqrtf(total / static_cast<float>(cols) + eps);
+        }
+        __syncthreads();
+        const float rstd = s_rstd;
+
+        uint16_t m = 0u;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                uint4 w_raw = __ldg(reinterpret_cast<const uint4*>(weight + c));
+                Bf16Vec8 wv;
+                *reinterpret_cast<uint4*>(&wv) = w_raw;
+                Bf16Vec8 hv = pack_f32x8_to_bf16(
+                    bf16_bits_to_f32(res_regs[p].u[0]) * rstd * bf16_bits_to_f32(wv.u[0]),
+                    bf16_bits_to_f32(res_regs[p].u[1]) * rstd * bf16_bits_to_f32(wv.u[1]),
+                    bf16_bits_to_f32(res_regs[p].u[2]) * rstd * bf16_bits_to_f32(wv.u[2]),
+                    bf16_bits_to_f32(res_regs[p].u[3]) * rstd * bf16_bits_to_f32(wv.u[3]),
+                    bf16_bits_to_f32(res_regs[p].u[4]) * rstd * bf16_bits_to_f32(wv.u[4]),
+                    bf16_bits_to_f32(res_regs[p].u[5]) * rstd * bf16_bits_to_f32(wv.u[5]),
+                    bf16_bits_to_f32(res_regs[p].u[6]) * rstd * bf16_bits_to_f32(wv.u[6]),
+                    bf16_bits_to_f32(res_regs[p].u[7]) * rstd * bf16_bits_to_f32(wv.u[7]));
+                res_regs[p] = hv;
+                m = max(m, vec8_max_abs(hv));
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        }
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(res_regs[p], inv_s);
+            }
+        }
+    } else {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 xv = *reinterpret_cast<const Bf16Vec8*>(rx + c);
+            Bf16Vec8 dv = *reinterpret_cast<const Bf16Vec8*>(rd + c);
+            Bf16Vec8 rv = pack_f32x8_to_bf16(
+                bf16_bits_to_f32(xv.u[0]) + bf16_bits_to_f32(dv.u[0]),
+                bf16_bits_to_f32(xv.u[1]) + bf16_bits_to_f32(dv.u[1]),
+                bf16_bits_to_f32(xv.u[2]) + bf16_bits_to_f32(dv.u[2]),
+                bf16_bits_to_f32(xv.u[3]) + bf16_bits_to_f32(dv.u[3]),
+                bf16_bits_to_f32(xv.u[4]) + bf16_bits_to_f32(dv.u[4]),
+                bf16_bits_to_f32(xv.u[5]) + bf16_bits_to_f32(dv.u[5]),
+                bf16_bits_to_f32(xv.u[6]) + bf16_bits_to_f32(dv.u[6]),
+                bf16_bits_to_f32(xv.u[7]) + bf16_bits_to_f32(dv.u[7]));
+            *reinterpret_cast<Bf16Vec8*>(rres + c) = rv;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = bf16_bits_to_f32(rv.u[i]);
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+        }
+        if ((tid & 31) == 0) warp_sum[tid >> 5] = sum_sq;
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) total += warp_sum[w];
+            s_rstd = rsqrtf(total / static_cast<float>(cols) + eps);
+        }
+        __syncthreads();
+        const float rstd = s_rstd;
+
+        uint16_t m = 0u;
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 rv = *reinterpret_cast<const Bf16Vec8*>(rres + c);
+            Bf16Vec8 wv = *reinterpret_cast<const Bf16Vec8*>(weight + c);
+            Bf16Vec8 hv = pack_f32x8_to_bf16(
+                bf16_bits_to_f32(rv.u[0]) * rstd * bf16_bits_to_f32(wv.u[0]),
+                bf16_bits_to_f32(rv.u[1]) * rstd * bf16_bits_to_f32(wv.u[1]),
+                bf16_bits_to_f32(rv.u[2]) * rstd * bf16_bits_to_f32(wv.u[2]),
+                bf16_bits_to_f32(rv.u[3]) * rstd * bf16_bits_to_f32(wv.u[3]),
+                bf16_bits_to_f32(rv.u[4]) * rstd * bf16_bits_to_f32(wv.u[4]),
+                bf16_bits_to_f32(rv.u[5]) * rstd * bf16_bits_to_f32(wv.u[5]),
+                bf16_bits_to_f32(rv.u[6]) * rstd * bf16_bits_to_f32(wv.u[6]),
+                bf16_bits_to_f32(rv.u[7]) * rstd * bf16_bits_to_f32(wv.u[7]));
+            m = max(m, vec8_max_abs(hv));
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        }
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 rv = *reinterpret_cast<const Bf16Vec8*>(rres + c);
+            Bf16Vec8 wv = *reinterpret_cast<const Bf16Vec8*>(weight + c);
+            Bf16Vec8 hv = pack_f32x8_to_bf16(
+                bf16_bits_to_f32(rv.u[0]) * rstd * bf16_bits_to_f32(wv.u[0]),
+                bf16_bits_to_f32(rv.u[1]) * rstd * bf16_bits_to_f32(wv.u[1]),
+                bf16_bits_to_f32(rv.u[2]) * rstd * bf16_bits_to_f32(wv.u[2]),
+                bf16_bits_to_f32(rv.u[3]) * rstd * bf16_bits_to_f32(wv.u[3]),
+                bf16_bits_to_f32(rv.u[4]) * rstd * bf16_bits_to_f32(wv.u[4]),
+                bf16_bits_to_f32(rv.u[5]) * rstd * bf16_bits_to_f32(wv.u[5]),
+                bf16_bits_to_f32(rv.u[6]) * rstd * bf16_bits_to_f32(wv.u[6]),
+                bf16_bits_to_f32(rv.u[7]) * rstd * bf16_bits_to_f32(wv.u[7]));
+            *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(hv, inv_s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void fused_residual_rmsnorm_pack_bf16_scalar_kernel(
+    const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ delta,
+    const uint16_t* __restrict__ weight,
+    uint16_t* __restrict__ res_out,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t rows,
+    int64_t cols,
+    float eps) {
+
+    __shared__ float warp_sum[8];
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_rstd;
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const uint16_t* rx = x + row * cols;
+    const uint16_t* rd = delta + row * cols;
+    uint16_t* rres = res_out + row * cols;
+    half* r_out = out_fp16 + row * cols;
+
+    float sum_sq = 0.0f;
+    for (int64_t c = tid; c < cols; c += 256) {
+        uint16_t r_bits = f32_to_bf16_bits(bf16_bits_to_f32(rx[c]) + bf16_bits_to_f32(rd[c]));
+        rres[c] = r_bits;
+        float v = bf16_bits_to_f32(r_bits);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, mask);
+    if ((tid & 31) == 0) warp_sum[tid >> 5] = sum_sq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += warp_sum[w];
+        s_rstd = rsqrtf(total / static_cast<float>(cols) + eps);
+    }
+    __syncthreads();
+    const float rstd = s_rstd;
+
+    uint16_t m = 0u;
+    for (int64_t c = tid; c < cols; c += 256) {
+        uint16_t h = f32_to_bf16_bits(bf16_bits_to_f32(rres[c]) * rstd * bf16_bits_to_f32(weight[c]));
+        m = max(m, static_cast<uint16_t>(h & 0x7FFFu));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    for (int64_t c = tid; c < cols; c += 256) {
+        uint16_t h = f32_to_bf16_bits(bf16_bits_to_f32(rres[c]) * rstd * bf16_bits_to_f32(weight[c]));
+        r_out[c] = __float2half_rn(bf16_bits_to_f32(h) * inv_s);
+    }
+}
+
+template <int THREADS, int PASSES>
+__global__ __launch_bounds__(THREADS) void fused_swiglu_pack_bf16_reg_kernel(
+    const uint16_t* __restrict__ gate,
+    const uint16_t* __restrict__ up,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t rows,
+    int64_t cols) {
+
+    constexpr int NUM_WARPS = THREADS / 32;
+    __shared__ uint16_t warp_max[NUM_WARPS];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const uint16_t* rg = gate + row * cols;
+    const uint16_t* ru = up + row * cols;
+    half* r_out = out_fp16 + row * cols;
+
+    Bf16Vec8 act_regs[PASSES];
+    uint16_t m = 0u;
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int64_t c = static_cast<int64_t>(p * THREADS + tid) * 8;
+        if (c < cols) {
+            Bf16Vec8 gv = *reinterpret_cast<const Bf16Vec8*>(rg + c);
+            Bf16Vec8 uv = *reinterpret_cast<const Bf16Vec8*>(ru + c);
+            Bf16Vec8 yv = pack_f32x8_to_bf16(
+                silu_f32(bf16_bits_to_f32(gv.u[0])) * bf16_bits_to_f32(uv.u[0]),
+                silu_f32(bf16_bits_to_f32(gv.u[1])) * bf16_bits_to_f32(uv.u[1]),
+                silu_f32(bf16_bits_to_f32(gv.u[2])) * bf16_bits_to_f32(uv.u[2]),
+                silu_f32(bf16_bits_to_f32(gv.u[3])) * bf16_bits_to_f32(uv.u[3]),
+                silu_f32(bf16_bits_to_f32(gv.u[4])) * bf16_bits_to_f32(uv.u[4]),
+                silu_f32(bf16_bits_to_f32(gv.u[5])) * bf16_bits_to_f32(uv.u[5]),
+                silu_f32(bf16_bits_to_f32(gv.u[6])) * bf16_bits_to_f32(uv.u[6]),
+                silu_f32(bf16_bits_to_f32(gv.u[7])) * bf16_bits_to_f32(uv.u[7]));
+            act_regs[p] = yv;
+            m = max(m, vec8_max_abs(yv));
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    }
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int64_t c = static_cast<int64_t>(p * THREADS + tid) * 8;
+        if (c < cols) {
+            *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(act_regs[p], inv_s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void fused_swiglu_pack_bf16_stream_kernel(
+    const uint16_t* __restrict__ gate,
+    const uint16_t* __restrict__ up,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t rows,
+    int64_t cols,
+    bool aligned8) {
+
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+    const uint16_t* rg = gate + row * cols;
+    const uint16_t* ru = up + row * cols;
+    half* r_out = out_fp16 + row * cols;
+
+    uint16_t m = 0u;
+    if (aligned8) {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 gv = *reinterpret_cast<const Bf16Vec8*>(rg + c);
+            Bf16Vec8 uv = *reinterpret_cast<const Bf16Vec8*>(ru + c);
+            Bf16Vec8 yv = pack_f32x8_to_bf16(
+                silu_f32(bf16_bits_to_f32(gv.u[0])) * bf16_bits_to_f32(uv.u[0]),
+                silu_f32(bf16_bits_to_f32(gv.u[1])) * bf16_bits_to_f32(uv.u[1]),
+                silu_f32(bf16_bits_to_f32(gv.u[2])) * bf16_bits_to_f32(uv.u[2]),
+                silu_f32(bf16_bits_to_f32(gv.u[3])) * bf16_bits_to_f32(uv.u[3]),
+                silu_f32(bf16_bits_to_f32(gv.u[4])) * bf16_bits_to_f32(uv.u[4]),
+                silu_f32(bf16_bits_to_f32(gv.u[5])) * bf16_bits_to_f32(uv.u[5]),
+                silu_f32(bf16_bits_to_f32(gv.u[6])) * bf16_bits_to_f32(uv.u[6]),
+                silu_f32(bf16_bits_to_f32(gv.u[7])) * bf16_bits_to_f32(uv.u[7]));
+            m = max(m, vec8_max_abs(yv));
+        }
+    } else {
+        for (int64_t c = tid; c < cols; c += 256) {
+            uint16_t y = f32_to_bf16_bits(silu_f32(bf16_bits_to_f32(rg[c])) * bf16_bits_to_f32(ru[c]));
+            m = max(m, static_cast<uint16_t>(y & 0x7FFFu));
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    if (aligned8) {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            Bf16Vec8 gv = *reinterpret_cast<const Bf16Vec8*>(rg + c);
+            Bf16Vec8 uv = *reinterpret_cast<const Bf16Vec8*>(ru + c);
+            Bf16Vec8 yv = pack_f32x8_to_bf16(
+                silu_f32(bf16_bits_to_f32(gv.u[0])) * bf16_bits_to_f32(uv.u[0]),
+                silu_f32(bf16_bits_to_f32(gv.u[1])) * bf16_bits_to_f32(uv.u[1]),
+                silu_f32(bf16_bits_to_f32(gv.u[2])) * bf16_bits_to_f32(uv.u[2]),
+                silu_f32(bf16_bits_to_f32(gv.u[3])) * bf16_bits_to_f32(uv.u[3]),
+                silu_f32(bf16_bits_to_f32(gv.u[4])) * bf16_bits_to_f32(uv.u[4]),
+                silu_f32(bf16_bits_to_f32(gv.u[5])) * bf16_bits_to_f32(uv.u[5]),
+                silu_f32(bf16_bits_to_f32(gv.u[6])) * bf16_bits_to_f32(uv.u[6]),
+                silu_f32(bf16_bits_to_f32(gv.u[7])) * bf16_bits_to_f32(uv.u[7]));
+            *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(yv, inv_s);
+        }
+    } else {
+        for (int64_t c = tid; c < cols; c += 256) {
+            uint16_t y = f32_to_bf16_bits(silu_f32(bf16_bits_to_f32(rg[c])) * bf16_bits_to_f32(ru[c]));
+            r_out[c] = __float2half_rn(bf16_bits_to_f32(y) * inv_s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void fused_transpose_bhsd_pack_bf16_kernel(
+    const uint16_t* __restrict__ x_bhsd,
+    half* __restrict__ out_fp16,
+    float* __restrict__ row_scales,
+    int64_t stride_b,
+    int64_t stride_h,
+    int64_t stride_s,
+    int64_t S,
+    int64_t H,
+    int64_t D,
+    int64_t rows,
+    bool aligned8) {
+
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const int64_t b = row / S;
+    const int64_t s = row % S;
+    const int64_t cols = H * D;
+    const uint16_t* base_bs = x_bhsd + b * stride_b + s * stride_s;
+    half* r_out = out_fp16 + row * cols;
+
+    uint16_t m = 0u;
+    if (aligned8 && cols <= 8192) {
+        Bf16Vec8 regs[4];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                const int64_t h = c / D;
+                const int64_t d = c % D;
+                regs[p] = *reinterpret_cast<const Bf16Vec8*>(base_bs + h * stride_h + d);
+                m = max(m, vec8_max_abs(regs[p]));
+            }
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int64_t c = static_cast<int64_t>(p * 256 + tid) * 8;
+            if (c < cols) {
+                *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(regs[p], inv_s);
+            }
+        }
+    } else if (aligned8) {
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            const int64_t h = c / D;
+            const int64_t d = c % D;
+            Bf16Vec8 v = *reinterpret_cast<const Bf16Vec8*>(base_bs + h * stride_h + d);
+            m = max(m, vec8_max_abs(v));
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+        for (int64_t c = static_cast<int64_t>(tid) * 8; c < cols; c += 256 * 8) {
+            const int64_t h = c / D;
+            const int64_t d = c % D;
+            Bf16Vec8 v = *reinterpret_cast<const Bf16Vec8*>(base_bs + h * stride_h + d);
+            *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(v, inv_s);
+        }
+    } else {
+        for (int64_t c = tid; c < cols; c += 256) {
+            const int64_t h = c / D;
+            const int64_t d = c % D;
+            uint16_t raw = base_bs[h * stride_h + d];
+            m = max(m, static_cast<uint16_t>(raw & 0x7FFFu));
+        }
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+        if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+        __syncthreads();
+        if (tid == 0) {
+            uint16_t gm = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+            int shift = compute_vec_shift(gm);
+            row_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+            s_inv = exp2_clamped(-shift);
+        }
+        __syncthreads();
+        const float inv_s = s_inv;
+        for (int64_t c = tid; c < cols; c += 256) {
+            const int64_t h = c / D;
+            const int64_t d = c % D;
+            r_out[c] = __float2half_rn(bf16_bits_to_f32(base_bs[h * stride_h + d]) * inv_s);
+        }
+    }
+}
+
+template <bool OUT_FP32>
+__global__ __launch_bounds__(256) void rescale_rowcol_bias_res_epilogue_kernel(
+    const float* __restrict__ in_f32,
+    const float* __restrict__ sA,
+    const float* __restrict__ sB,
+    const void* __restrict__ bias_ptr,
+    LoRADtype bias_dt,
+    const void* __restrict__ res_ptr,
+    void* __restrict__ out_c,
+    int64_t M,
+    int64_t N) {
+
+    const size_t n_sz = static_cast<size_t>(N);
+    if ((N & 1) == 0) {
+        const size_t pair_idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+        const size_t total_pairs = (static_cast<size_t>(M) * n_sz) >> 1;
+        if (pair_idx >= total_pairs) return;
+        const size_t idx0 = pair_idx << 1;
+        const size_t r = idx0 / n_sz;
+        const size_t c0 = idx0 % n_sz;
+        const float sa = __ldg(sA + r);
+        const float2 raw2 = *reinterpret_cast<const float2*>(in_f32 + idx0);
+        float v0 = raw2.x * (sa * __ldg(sB + c0));
+        float v1 = raw2.y * (sa * __ldg(sB + c0 + 1));
+        if (bias_ptr != nullptr) {
+            v0 += load_lora_elem(bias_ptr, c0, bias_dt);
+            v1 += load_lora_elem(bias_ptr, c0 + 1, bias_dt);
+        }
+        if constexpr (OUT_FP32) {
+            if (res_ptr != nullptr) {
+                const float* rf = static_cast<const float*>(res_ptr);
+                v0 += rf[idx0];
+                v1 += rf[idx0 + 1];
+            }
+            *reinterpret_cast<float2*>(static_cast<float*>(out_c) + idx0) = make_float2(v0, v1);
+        } else {
+            if (res_ptr == nullptr) {
+                *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out_c) + idx0) =
+                    __floats2bfloat162_rn(v0, v1);
+            } else {
+                const uint16_t* rb = static_cast<const uint16_t*>(res_ptr);
+                float o0 = round_f32_via_bf16(v0) + bf16_bits_to_f32(rb[idx0]);
+                float o1 = round_f32_via_bf16(v1) + bf16_bits_to_f32(rb[idx0 + 1]);
+                *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(out_c) + idx0) =
+                    __floats2bfloat162_rn(o0, o1);
+            }
+        }
+    } else {
+        const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+        const size_t total = static_cast<size_t>(M) * n_sz;
+        if (idx >= total) return;
+        const size_t r = idx / n_sz;
+        const size_t c = idx % n_sz;
+        float v = in_f32[idx] * (__ldg(sA + r) * __ldg(sB + c));
+        if (bias_ptr != nullptr) {
+            v += load_lora_elem(bias_ptr, c, bias_dt);
+        }
+        if constexpr (OUT_FP32) {
+            if (res_ptr != nullptr) v += static_cast<const float*>(res_ptr)[idx];
+            static_cast<float*>(out_c)[idx] = v;
+        } else {
+            if (res_ptr != nullptr) {
+                v = round_f32_via_bf16(v) + bf16_bits_to_f32(static_cast<const uint16_t*>(res_ptr)[idx]);
+            }
+            static_cast<__nv_bfloat16*>(out_c)[idx] = __float2bfloat16_rn(v);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void rescale_rowcol_split3_epilogue_kernel(
+    const float* __restrict__ in_f32,
+    const float* __restrict__ sA,
+    const float* __restrict__ sB,
+    const void* __restrict__ bias_ptr,
+    LoRADtype bias_dt,
+    __nv_bfloat16* __restrict__ out0,
+    __nv_bfloat16* __restrict__ out1,
+    __nv_bfloat16* __restrict__ out2,
+    int64_t M,
+    int64_t N0,
+    int64_t N1,
+    int64_t N2) {
+
+    const int64_t N_tot = N0 + N1 + N2;
+    const size_t n_sz = static_cast<size_t>(N_tot);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    const size_t total = static_cast<size_t>(M) * n_sz;
+    if (idx >= total) return;
+
+    const size_t r = idx / n_sz;
+    const size_t c = idx % n_sz;
+    float v = in_f32[idx] * (__ldg(sA + r) * __ldg(sB + c));
+    if (bias_ptr != nullptr) {
+        v += load_lora_elem(bias_ptr, c, bias_dt);
+    }
+    const __nv_bfloat16 out_b = __float2bfloat16_rn(v);
+    const int64_t ci = static_cast<int64_t>(c);
+    if (ci < N0) {
+        out0[r * static_cast<size_t>(N0) + c] = out_b;
+    } else if (ci < N0 + N1) {
+        out1[r * static_cast<size_t>(N1) + static_cast<size_t>(ci - N0)] = out_b;
+    } else {
+        out2[r * static_cast<size_t>(N2) + static_cast<size_t>(ci - N0 - N1)] = out_b;
+    }
+}
+
+template <int THREADS, int PASSES>
+__global__ __launch_bounds__(THREADS) void rescale_swiglu_rowscale_pack_reg_kernel(
+    const float* __restrict__ in_gu_f32,
+    const float* __restrict__ sA,
+    const float* __restrict__ sB_gu,
+    const void* __restrict__ bias_ptr,
+    LoRADtype bias_dt,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_scales,
+    int64_t rows,
+    int64_t mlp) {
+
+    constexpr int NUM_WARPS = THREADS / 32;
+    __shared__ uint16_t warp_max[NUM_WARPS];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const float sa = __ldg(sA + row);
+    const float* r_gate = in_gu_f32 + row * (2 * mlp);
+    const float* r_up = r_gate + mlp;
+    const float* sb_gate = sB_gu;
+    const float* sb_up = sB_gu + mlp;
+    half* r_out = out_fp16 + row * mlp;
+
+    Bf16Vec8 act_regs[PASSES];
+    uint16_t m = 0u;
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int64_t c = static_cast<int64_t>(p * THREADS + tid) * 8;
+        if (c < mlp) {
+            const float4 g0 = *reinterpret_cast<const float4*>(r_gate + c);
+            const float4 g1 = *reinterpret_cast<const float4*>(r_gate + c + 4);
+            const float4 u0 = *reinterpret_cast<const float4*>(r_up + c);
+            const float4 u1 = *reinterpret_cast<const float4*>(r_up + c + 4);
+            const float4 sg0 = __ldg(reinterpret_cast<const float4*>(sb_gate + c));
+            const float4 sg1 = __ldg(reinterpret_cast<const float4*>(sb_gate + c + 4));
+            const float4 su0 = __ldg(reinterpret_cast<const float4*>(sb_up + c));
+            const float4 su1 = __ldg(reinterpret_cast<const float4*>(sb_up + c + 4));
+
+            float gf[8] = {
+                g0.x * (sa * sg0.x), g0.y * (sa * sg0.y), g0.z * (sa * sg0.z), g0.w * (sa * sg0.w),
+                g1.x * (sa * sg1.x), g1.y * (sa * sg1.y), g1.z * (sa * sg1.z), g1.w * (sa * sg1.w)
+            };
+            float uf[8] = {
+                u0.x * (sa * su0.x), u0.y * (sa * su0.y), u0.z * (sa * su0.z), u0.w * (sa * su0.w),
+                u1.x * (sa * su1.x), u1.y * (sa * su1.y), u1.z * (sa * su1.z), u1.w * (sa * su1.w)
+            };
+            if (bias_ptr != nullptr) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    gf[i] += load_lora_elem(bias_ptr, static_cast<size_t>(c + i), bias_dt);
+                    uf[i] += load_lora_elem(bias_ptr, static_cast<size_t>(mlp + c + i), bias_dt);
+                }
+            }
+            Bf16Vec8 yv = pack_f32x8_to_bf16(
+                silu_f32(round_f32_via_bf16(gf[0])) * round_f32_via_bf16(uf[0]),
+                silu_f32(round_f32_via_bf16(gf[1])) * round_f32_via_bf16(uf[1]),
+                silu_f32(round_f32_via_bf16(gf[2])) * round_f32_via_bf16(uf[2]),
+                silu_f32(round_f32_via_bf16(gf[3])) * round_f32_via_bf16(uf[3]),
+                silu_f32(round_f32_via_bf16(gf[4])) * round_f32_via_bf16(uf[4]),
+                silu_f32(round_f32_via_bf16(gf[5])) * round_f32_via_bf16(uf[5]),
+                silu_f32(round_f32_via_bf16(gf[6])) * round_f32_via_bf16(uf[6]),
+                silu_f32(round_f32_via_bf16(gf[7])) * round_f32_via_bf16(uf[7]));
+            act_regs[p] = yv;
+            m = max(m, vec8_max_abs(yv));
+        }
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < NUM_WARPS; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        out_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    #pragma unroll
+    for (int p = 0; p < PASSES; ++p) {
+        const int64_t c = static_cast<int64_t>(p * THREADS + tid) * 8;
+        if (c < mlp) {
+            *reinterpret_cast<uint4*>(r_out + c) = convert_vec8_scaled(act_regs[p], inv_s);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void rescale_swiglu_rowscale_pack_stream_kernel(
+    const float* __restrict__ in_gu_f32,
+    const float* __restrict__ sA,
+    const float* __restrict__ sB_gu,
+    const void* __restrict__ bias_ptr,
+    LoRADtype bias_dt,
+    half* __restrict__ out_fp16,
+    float* __restrict__ out_scales,
+    int64_t rows,
+    int64_t mlp) {
+
+    __shared__ uint16_t warp_max[8];
+    __shared__ float s_inv;
+
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = threadIdx.x;
+
+    const float sa = __ldg(sA + row);
+    const float* r_gate = in_gu_f32 + row * (2 * mlp);
+    const float* r_up = r_gate + mlp;
+    half* r_out = out_fp16 + row * mlp;
+
+    uint16_t m = 0u;
+    for (int64_t c = tid; c < mlp; c += 256) {
+        float gv = r_gate[c] * (sa * __ldg(sB_gu + c));
+        float uv = r_up[c] * (sa * __ldg(sB_gu + mlp + c));
+        if (bias_ptr != nullptr) {
+            gv += load_lora_elem(bias_ptr, static_cast<size_t>(c), bias_dt);
+            uv += load_lora_elem(bias_ptr, static_cast<size_t>(mlp + c), bias_dt);
+        }
+        uint16_t y = f32_to_bf16_bits(silu_f32(round_f32_via_bf16(gv)) * round_f32_via_bf16(uv));
+        m = max(m, static_cast<uint16_t>(y & 0x7FFFu));
+    }
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, mask));
+    if ((tid & 31) == 0) warp_max[tid >> 5] = m;
+    __syncthreads();
+    if (tid == 0) {
+        uint16_t gm = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) gm = max(gm, warp_max[w]);
+        int shift = compute_vec_shift(gm);
+        out_scales[row] = (gm == 0u) ? 0.0f : exp2_clamped(shift);
+        s_inv = exp2_clamped(-shift);
+    }
+    __syncthreads();
+    const float inv_s = s_inv;
+
+    for (int64_t c = tid; c < mlp; c += 256) {
+        float gv = r_gate[c] * (sa * __ldg(sB_gu + c));
+        float uv = r_up[c] * (sa * __ldg(sB_gu + mlp + c));
+        if (bias_ptr != nullptr) {
+            gv += load_lora_elem(bias_ptr, static_cast<size_t>(c), bias_dt);
+            uv += load_lora_elem(bias_ptr, static_cast<size_t>(mlp + c), bias_dt);
+        }
+        uint16_t y = f32_to_bf16_bits(silu_f32(round_f32_via_bf16(gv)) * round_f32_via_bf16(uv));
+        r_out[c] = __float2half_rn(bf16_bits_to_f32(y) * inv_s);
+    }
+}
+
+torch::Tensor run_rowcol_cublas_bias_res_from_scaled(
+    const torch::Tensor& a_fp16,
+    const torch::Tensor& s_a,
+    const torch::Tensor& b_fp16,
+    const torch::Tensor& s_b,
+    const void* bias_ptr,
+    LoRADtype bias_dt,
+    const void* res_ptr,
+    bool transpose_b,
+    bool out_fp32,
+    cudaStream_t stream) {
+
+    const int64_t M64 = a_fp16.size(0);
+    const int64_t K64 = a_fp16.size(1);
+    const int64_t N64 = transpose_b ? b_fp16.size(0) : b_fp16.size(1);
+    const int M = static_cast<int>(M64);
+    const int K = static_cast<int>(K64);
+    const int N = static_cast<int>(N64);
+
+    auto c_f32 = torch::empty({M64, N64}, a_fp16.options().dtype(at::kFloat));
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+
+    cublasStatus_t status;
+    if (transpose_b) {
+        status = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            b_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+            a_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+            &beta,
+            c_f32.data_ptr<float>(), CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    } else {
+        status = cublasGemmEx(
+            handle, CUBLAS_OP_N, CUBLAS_OP_N,
+            N, M, K, &alpha,
+            b_fp16.data_ptr<at::Half>(), CUDA_R_16F, N,
+            a_fp16.data_ptr<at::Half>(), CUDA_R_16F, K,
+            &beta,
+            c_f32.data_ptr<float>(), CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
+    TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "cublasGemmEx failed in rowcol_cublas");
+
+    const size_t work = ((N64 & 1) == 0)
+        ? ((static_cast<size_t>(M64) * static_cast<size_t>(N64)) >> 1)
+        : (static_cast<size_t>(M64) * static_cast<size_t>(N64));
+    const size_t blocks = (work + 255) / 256;
+    TORCH_CHECK(blocks <= 2147483647ULL, "epilogue grid exceeds CUDA maxGridSize.x");
+
+    if (out_fp32) {
+        rescale_rowcol_bias_res_epilogue_kernel<true><<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+            c_f32.data_ptr<float>(), s_a.data_ptr<float>(), s_b.data_ptr<float>(),
+            bias_ptr, bias_dt, res_ptr, c_f32.data_ptr<float>(), M64, N64);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return c_f32;
+    } else {
+        auto c_bf16 = torch::empty({M64, N64}, a_fp16.options().dtype(at::kBFloat16));
+        rescale_rowcol_bias_res_epilogue_kernel<false><<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+            c_f32.data_ptr<float>(), s_a.data_ptr<float>(), s_b.data_ptr<float>(),
+            bias_ptr, bias_dt, res_ptr, c_bf16.data_ptr<at::BFloat16>(), M64, N64);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return c_bf16;
+    }
+}
+
 }
 
 std::tuple<torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, c10::optional<torch::Tensor>> prepack_bf16_weight(
@@ -2408,6 +3534,454 @@ torch::Tensor turing_bf16_gemm(
     return c;
 }
 
+std::tuple<torch::Tensor, torch::Tensor> pack_bf16_rowscale_ext(const torch::Tensor& x) {
+    TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() >= 1 && x.is_contiguous(),
+                "x must be a contiguous CUDA bfloat16 tensor with dim >= 1");
+    const int64_t cols64 = x.size(-1);
+    TORCH_CHECK(cols64 >= 1 && cols64 <= MAX_DIM, "K must be within [1, 2^30]");
+    const int64_t rows64 = x.numel() / cols64;
+    TORCH_CHECK(rows64 >= 1 && rows64 <= MAX_DIM, "rows must be within [1, 2^30]");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto x_2d = x.view({rows64, cols64});
+    auto [fp16_2d, s_1d] = quantize_rowscale(x_2d, stream);
+    auto batch_sizes = x.sizes().slice(0, x.dim() - 1);
+    return {fp16_2d.view(x.sizes()), s_1d.view(batch_sizes)};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_rmsnorm_pack_bf16_ext(
+    const torch::Tensor& x,
+    const torch::Tensor& weight,
+    double eps) {
+
+    TORCH_CHECK(x.is_cuda() && weight.is_cuda(), "x and weight must be CUDA tensors");
+    TORCH_CHECK(x.device() == weight.device(), "x and weight must be on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kBFloat16,
+                "x and weight must be torch.bfloat16");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous(), "x and weight must be contiguous");
+    TORCH_CHECK(weight.dim() == 1 && x.dim() >= 1 && x.size(-1) == weight.size(0),
+                "weight shape must match x.size(-1)");
+
+    const int64_t cols64 = x.size(-1);
+    TORCH_CHECK(cols64 >= 1 && cols64 <= MAX_DIM, "cols must be within [1, 2^30]");
+    const int64_t rows64 = x.numel() / cols64;
+    TORCH_CHECK(rows64 >= 1 && rows64 <= MAX_DIM, "rows must be within [1, 2^30]");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto out_fp16 = torch::empty_like(x, x.options().dtype(at::kHalf));
+    auto s_x = torch::empty(x.sizes().slice(0, x.dim() - 1), x.options().dtype(at::kFloat));
+
+    const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(x.data_ptr<at::BFloat16>());
+    const uint16_t* w_ptr = reinterpret_cast<const uint16_t*>(weight.data_ptr<at::BFloat16>());
+    half* out_ptr = reinterpret_cast<half*>(out_fp16.data_ptr<at::Half>());
+    float* s_ptr = s_x.data_ptr<float>();
+
+    const bool aligned8 = ((cols64 % 8) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(x_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(w_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u);
+
+    if (aligned8) {
+        fused_rmsnorm_pack_bf16_vec8_kernel<<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+            x_ptr, w_ptr, out_ptr, s_ptr, rows64, cols64, static_cast<float>(eps));
+    } else {
+        fused_rmsnorm_pack_bf16_scalar_kernel<<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+            x_ptr, w_ptr, out_ptr, s_ptr, rows64, cols64, static_cast<float>(eps));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_fp16, s_x};
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fused_residual_rmsnorm_pack_bf16_ext(
+    const torch::Tensor& x,
+    const torch::Tensor& delta,
+    const torch::Tensor& weight,
+    double eps) {
+
+    TORCH_CHECK(x.is_cuda() && delta.is_cuda() && weight.is_cuda(),
+                "x, delta, and weight must be CUDA tensors");
+    TORCH_CHECK(x.device() == delta.device() && x.device() == weight.device(),
+                "x, delta, and weight must be on the same CUDA device");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && delta.scalar_type() == at::kBFloat16 &&
+                weight.scalar_type() == at::kBFloat16,
+                "x, delta, and weight must be torch.bfloat16");
+    TORCH_CHECK(x.sizes() == delta.sizes(), "x and delta must have identical shapes");
+    TORCH_CHECK(x.is_contiguous() && delta.is_contiguous() && weight.is_contiguous(),
+                "x, delta, and weight must be contiguous");
+    TORCH_CHECK(weight.dim() == 1 && x.dim() >= 1 && x.size(-1) == weight.size(0),
+                "weight shape must match x.size(-1)");
+
+    const int64_t cols64 = x.size(-1);
+    TORCH_CHECK(cols64 >= 1 && cols64 <= MAX_DIM, "cols must be within [1, 2^30]");
+    const int64_t rows64 = x.numel() / cols64;
+    TORCH_CHECK(rows64 >= 1 && rows64 <= MAX_DIM, "rows must be within [1, 2^30]");
+
+    c10::cuda::CUDAGuard device_guard(x.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto res_out = torch::empty_like(x);
+    auto out_fp16 = torch::empty_like(x, x.options().dtype(at::kHalf));
+    auto s_x = torch::empty(x.sizes().slice(0, x.dim() - 1), x.options().dtype(at::kFloat));
+
+    const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(x.data_ptr<at::BFloat16>());
+    const uint16_t* d_ptr = reinterpret_cast<const uint16_t*>(delta.data_ptr<at::BFloat16>());
+    const uint16_t* w_ptr = reinterpret_cast<const uint16_t*>(weight.data_ptr<at::BFloat16>());
+    uint16_t* res_ptr = reinterpret_cast<uint16_t*>(res_out.data_ptr<at::BFloat16>());
+    half* out_ptr = reinterpret_cast<half*>(out_fp16.data_ptr<at::Half>());
+    float* s_ptr = s_x.data_ptr<float>();
+
+    const bool aligned8 = ((cols64 % 8) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(x_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(d_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(w_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(res_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u);
+
+    if (aligned8) {
+        fused_residual_rmsnorm_pack_bf16_vec8_kernel<<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+            x_ptr, d_ptr, w_ptr, res_ptr, out_ptr, s_ptr, rows64, cols64, static_cast<float>(eps));
+    } else {
+        fused_residual_rmsnorm_pack_bf16_scalar_kernel<<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+            x_ptr, d_ptr, w_ptr, res_ptr, out_ptr, s_ptr, rows64, cols64, static_cast<float>(eps));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {res_out, out_fp16, s_x};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_swiglu_pack_bf16_ext(
+    const torch::Tensor& gate,
+    const torch::Tensor& up) {
+
+    TORCH_CHECK(gate.is_cuda() && up.is_cuda(), "gate and up must be CUDA tensors");
+    TORCH_CHECK(gate.device() == up.device(), "gate and up must be on the same CUDA device");
+    TORCH_CHECK(gate.scalar_type() == at::kBFloat16 && up.scalar_type() == at::kBFloat16,
+                "gate and up must be torch.bfloat16");
+    TORCH_CHECK(gate.sizes() == up.sizes() && gate.dim() >= 1,
+                "gate and up must have identical shapes with dim >= 1");
+    TORCH_CHECK(gate.is_contiguous() && up.is_contiguous(), "gate and up must be contiguous");
+
+    const int64_t cols64 = gate.size(-1);
+    TORCH_CHECK(cols64 >= 1 && cols64 <= MAX_DIM, "cols must be within [1, 2^30]");
+    const int64_t rows64 = gate.numel() / cols64;
+    TORCH_CHECK(rows64 >= 1 && rows64 <= MAX_DIM, "rows must be within [1, 2^30]");
+
+    c10::cuda::CUDAGuard device_guard(gate.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto out_fp16 = torch::empty_like(gate, gate.options().dtype(at::kHalf));
+    auto s_act = torch::empty(gate.sizes().slice(0, gate.dim() - 1), gate.options().dtype(at::kFloat));
+
+    const uint16_t* g_ptr = reinterpret_cast<const uint16_t*>(gate.data_ptr<at::BFloat16>());
+    const uint16_t* u_ptr = reinterpret_cast<const uint16_t*>(up.data_ptr<at::BFloat16>());
+    half* out_ptr = reinterpret_cast<half*>(out_fp16.data_ptr<at::Half>());
+    float* s_ptr = s_act.data_ptr<float>();
+
+    const bool aligned8 = ((cols64 % 8) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(g_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(u_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u);
+
+    if (aligned8 && cols64 <= 4096) {
+        fused_swiglu_pack_bf16_reg_kernel<256, 2><<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+            g_ptr, u_ptr, out_ptr, s_ptr, rows64, cols64);
+    } else if (aligned8 && cols64 <= 16384) {
+        fused_swiglu_pack_bf16_reg_kernel<512, 4><<<static_cast<unsigned int>(rows64), 512, 0, stream>>>(
+            g_ptr, u_ptr, out_ptr, s_ptr, rows64, cols64);
+    } else {
+        fused_swiglu_pack_bf16_stream_kernel<<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+            g_ptr, u_ptr, out_ptr, s_ptr, rows64, cols64, aligned8);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_fp16, s_act};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> fused_transpose_bhsd_pack_bf16_ext(
+    const torch::Tensor& x_bhsd) {
+
+    TORCH_CHECK(x_bhsd.is_cuda() && x_bhsd.scalar_type() == at::kBFloat16 && x_bhsd.dim() == 4,
+                "x_bhsd must be a 4D [B, H, S, D] CUDA bfloat16 tensor");
+    TORCH_CHECK(x_bhsd.stride(3) == 1, "x_bhsd must have contiguous last dim (stride(3) == 1)");
+
+    const int64_t B = x_bhsd.size(0);
+    const int64_t H = x_bhsd.size(1);
+    const int64_t S = x_bhsd.size(2);
+    const int64_t D = x_bhsd.size(3);
+    const int64_t rows64 = B * S;
+    const int64_t cols64 = H * D;
+    TORCH_CHECK(rows64 >= 1 && rows64 <= MAX_DIM && cols64 >= 1 && cols64 <= MAX_DIM,
+                "B*S and H*D must be within [1, 2^30]");
+
+    c10::cuda::CUDAGuard device_guard(x_bhsd.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto out_fp16 = torch::empty({B, S, cols64}, x_bhsd.options().dtype(at::kHalf));
+    auto s_x = torch::empty({B, S}, x_bhsd.options().dtype(at::kFloat));
+
+    const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(x_bhsd.data_ptr<at::BFloat16>());
+    half* out_ptr = reinterpret_cast<half*>(out_fp16.data_ptr<at::Half>());
+    float* s_ptr = s_x.data_ptr<float>();
+
+    const int64_t sb = x_bhsd.stride(0);
+    const int64_t sh = x_bhsd.stride(1);
+    const int64_t ss = x_bhsd.stride(2);
+    const bool aligned8 = ((D % 8) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(x_ptr) % 16u) == 0u) &&
+                          ((sb % 8) == 0) && ((sh % 8) == 0) && ((ss % 8) == 0);
+
+    fused_transpose_bhsd_pack_bf16_kernel<<<static_cast<unsigned int>(rows64), 256, 0, stream>>>(
+        x_ptr, out_ptr, s_ptr, sb, sh, ss, S, H, D, rows64, aligned8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_fp16, s_x};
+}
+
+torch::Tensor turing_bf16_linear_prepacked_x_ext(
+    const torch::Tensor& x_fp16,
+    const torch::Tensor& s_x,
+    const torch::Tensor& b_fp16,
+    const torch::Tensor& s_b,
+    const c10::optional<torch::Tensor>& bias_opt,
+    const c10::optional<torch::Tensor>& res_opt,
+    bool transpose_b,
+    const std::string& out_dtype) {
+
+    TORCH_CHECK(x_fp16.is_cuda() && s_x.is_cuda() && b_fp16.is_cuda() && s_b.is_cuda(),
+                "x_fp16, s_x, b_fp16, and s_b must be CUDA tensors");
+    TORCH_CHECK(x_fp16.device() == s_x.device() && x_fp16.device() == b_fp16.device() && x_fp16.device() == s_b.device(),
+                "x_fp16, s_x, b_fp16, and s_b must be on the same CUDA device");
+    TORCH_CHECK(x_fp16.scalar_type() == at::kHalf && x_fp16.dim() == 2 && x_fp16.is_contiguous(),
+                "x_fp16 must be 2D contiguous CUDA float16 [M, K]");
+    TORCH_CHECK(b_fp16.scalar_type() == at::kHalf && b_fp16.dim() == 2 && b_fp16.is_contiguous(),
+                "b_fp16 must be 2D contiguous CUDA float16");
+    TORCH_CHECK(s_x.scalar_type() == at::kFloat && s_x.is_contiguous(),
+                "s_x must be contiguous CUDA float32");
+    TORCH_CHECK(s_b.scalar_type() == at::kFloat && s_b.is_contiguous(),
+                "s_b must be contiguous CUDA float32");
+
+    const int64_t M64 = x_fp16.size(0);
+    const int64_t K64 = x_fp16.size(1);
+    const int64_t b_k = transpose_b ? b_fp16.size(1) : b_fp16.size(0);
+    const int64_t N64 = transpose_b ? b_fp16.size(0) : b_fp16.size(1);
+    TORCH_CHECK(K64 == b_k, "inner K dimension mismatch between x_fp16 and b_fp16");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N, K must be within [1, 2^30]");
+    TORCH_CHECK(s_x.numel() == M64, "s_x numel must equal M");
+    TORCH_CHECK(s_b.numel() == N64, "s_b numel must equal N");
+
+    const bool out_fp32 = (out_dtype == "fp32");
+    TORCH_CHECK(out_fp32 || out_dtype == "bf16", "out_dtype must be 'bf16' or 'fp32'");
+
+    const void* bias_ptr = nullptr;
+    LoRADtype bias_dt = LoRADtype::BF16;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        const auto& b = *bias_opt;
+        TORCH_CHECK(b.is_cuda() && b.device() == x_fp16.device() && b.is_contiguous() && b.numel() == N64,
+                    "bias must be contiguous CUDA tensor of length N");
+        bias_dt = parse_lora_dtype(b.scalar_type());
+        bias_ptr = b.data_ptr();
+    }
+
+    const void* res_ptr = nullptr;
+    if (res_opt.has_value() && res_opt->defined()) {
+        const auto& r = *res_opt;
+        const auto expected_st = out_fp32 ? at::kFloat : at::kBFloat16;
+        TORCH_CHECK(r.is_cuda() && r.device() == x_fp16.device() && r.is_contiguous() &&
+                    r.scalar_type() == expected_st && r.numel() == M64 * N64,
+                    "residual must be contiguous CUDA tensor matching output shape and dtype");
+        res_ptr = r.data_ptr();
+    }
+
+    c10::cuda::CUDAGuard device_guard(x_fp16.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    return run_rowcol_cublas_bias_res_from_scaled(
+        x_fp16, s_x, b_fp16, s_b, bias_ptr, bias_dt, res_ptr, transpose_b, out_fp32, stream);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> turing_bf16_qkv_prepacked_x_ext(
+    const torch::Tensor& x_fp16,
+    const torch::Tensor& s_x,
+    const torch::Tensor& b_qkv_fp16,
+    const torch::Tensor& s_b_qkv,
+    const c10::optional<torch::Tensor>& bias_opt,
+    int64_t n0,
+    int64_t n1,
+    int64_t n2) {
+
+    TORCH_CHECK(x_fp16.is_cuda() && s_x.is_cuda() && b_qkv_fp16.is_cuda() && s_b_qkv.is_cuda(),
+                "x_fp16, s_x, b_qkv_fp16, and s_b_qkv must be CUDA tensors");
+    TORCH_CHECK(x_fp16.scalar_type() == at::kHalf && x_fp16.dim() == 2 && x_fp16.is_contiguous(),
+                "x_fp16 must be 2D contiguous CUDA float16 [M, K]");
+    TORCH_CHECK(b_qkv_fp16.scalar_type() == at::kHalf && b_qkv_fp16.dim() == 2 && b_qkv_fp16.is_contiguous(),
+                "b_qkv_fp16 must be 2D contiguous CUDA float16 [N_qkv, K]");
+    TORCH_CHECK(s_x.scalar_type() == at::kFloat && s_x.is_contiguous() &&
+                s_b_qkv.scalar_type() == at::kFloat && s_b_qkv.is_contiguous(),
+                "s_x and s_b_qkv must be contiguous CUDA float32");
+
+    const int64_t M64 = x_fp16.size(0);
+    const int64_t K64 = x_fp16.size(1);
+    const int64_t N_tot = n0 + n1 + n2;
+    TORCH_CHECK(n0 >= 1 && n1 >= 1 && n2 >= 1 && b_qkv_fp16.size(0) == N_tot && b_qkv_fp16.size(1) == K64,
+                "b_qkv_fp16 shape mismatch against (n0 + n1 + n2, K)");
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N_tot <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, N_tot, K must be within [1, 2^30]");
+    TORCH_CHECK(s_x.numel() == M64 && s_b_qkv.numel() == N_tot, "scale length mismatch in qkv_prepacked_x");
+
+    const void* bias_ptr = nullptr;
+    LoRADtype bias_dt = LoRADtype::BF16;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        const auto& b = *bias_opt;
+        TORCH_CHECK(b.is_cuda() && b.device() == x_fp16.device() && b.is_contiguous() && b.numel() == N_tot,
+                    "bias must be contiguous CUDA tensor of length N_tot");
+        bias_dt = parse_lora_dtype(b.scalar_type());
+        bias_ptr = b.data_ptr();
+    }
+
+    c10::cuda::CUDAGuard device_guard(x_fp16.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+
+    auto c_f32 = torch::empty({M64, N_tot}, x_fp16.options().dtype(at::kFloat));
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    TORCH_CHECK(
+        cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            static_cast<int>(N_tot), static_cast<int>(M64), static_cast<int>(K64),
+            &one,
+            b_qkv_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            x_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            &zero,
+            c_f32.data_ptr<float>(), CUDA_R_32F, static_cast<int>(N_tot),
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+        "cublasGemmEx failed in turing_bf16_qkv_prepacked_x");
+
+    auto bf16_opts = x_fp16.options().dtype(at::kBFloat16);
+    auto out0 = torch::empty({M64, n0}, bf16_opts);
+    auto out1 = torch::empty({M64, n1}, bf16_opts);
+    auto out2 = torch::empty({M64, n2}, bf16_opts);
+
+    const size_t total = static_cast<size_t>(M64) * static_cast<size_t>(N_tot);
+    const size_t blocks = (total + 255) / 256;
+    TORCH_CHECK(blocks <= 2147483647ULL, "qkv split epilogue grid exceeds CUDA maxGridSize.x");
+
+    rescale_rowcol_split3_epilogue_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+        c_f32.data_ptr<float>(),
+        s_x.data_ptr<float>(),
+        s_b_qkv.data_ptr<float>(),
+        bias_ptr,
+        bias_dt,
+        reinterpret_cast<__nv_bfloat16*>(out0.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(out1.data_ptr<at::BFloat16>()),
+        reinterpret_cast<__nv_bfloat16*>(out2.data_ptr<at::BFloat16>()),
+        M64, n0, n1, n2);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out0, out1, out2};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> turing_bf16_gate_up_swiglu_pack_prepacked_x_ext(
+    const torch::Tensor& x_fp16,
+    const torch::Tensor& s_x,
+    const torch::Tensor& b_gu_fp16,
+    const torch::Tensor& s_b_gu,
+    const c10::optional<torch::Tensor>& bias_opt) {
+
+    TORCH_CHECK(x_fp16.is_cuda() && s_x.is_cuda() && b_gu_fp16.is_cuda() && s_b_gu.is_cuda(),
+                "x_fp16, s_x, b_gu_fp16, and s_b_gu must be CUDA tensors");
+    TORCH_CHECK(x_fp16.scalar_type() == at::kHalf && x_fp16.dim() == 2 && x_fp16.is_contiguous(),
+                "x_fp16 must be 2D contiguous CUDA float16 [M, K]");
+    TORCH_CHECK(b_gu_fp16.scalar_type() == at::kHalf && b_gu_fp16.dim() == 2 && b_gu_fp16.is_contiguous(),
+                "b_gu_fp16 must be 2D contiguous CUDA float16 [2 * mlp, K]");
+    TORCH_CHECK(s_x.scalar_type() == at::kFloat && s_x.is_contiguous() &&
+                s_b_gu.scalar_type() == at::kFloat && s_b_gu.is_contiguous(),
+                "s_x and s_b_gu must be contiguous CUDA float32");
+
+    const int64_t M64 = x_fp16.size(0);
+    const int64_t K64 = x_fp16.size(1);
+    const int64_t N_gu = b_gu_fp16.size(0);
+    TORCH_CHECK(b_gu_fp16.size(1) == K64 && (N_gu % 2) == 0 && N_gu >= 2,
+                "b_gu_fp16 must have shape [2 * mlp, K]");
+    const int64_t mlp64 = N_gu / 2;
+    TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N_gu <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
+                "M, 2*mlp, K must be within [1, 2^30]");
+    TORCH_CHECK(s_x.numel() == M64 && s_b_gu.numel() == N_gu, "scale length mismatch in gate_up_swiglu_pack");
+
+    const void* bias_ptr = nullptr;
+    LoRADtype bias_dt = LoRADtype::BF16;
+    if (bias_opt.has_value() && bias_opt->defined()) {
+        const auto& b = *bias_opt;
+        TORCH_CHECK(b.is_cuda() && b.device() == x_fp16.device() && b.is_contiguous() && b.numel() == N_gu,
+                    "bias must be contiguous CUDA tensor of length 2 * mlp");
+        bias_dt = parse_lora_dtype(b.scalar_type());
+        bias_ptr = b.data_ptr();
+    }
+
+    c10::cuda::CUDAGuard device_guard(x_fp16.device());
+    cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
+    TORCH_CHECK(prop->major > 7 || (prop->major == 7 && prop->minor >= 5), "requires SM 7.5 or newer");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cublasHandle_t handle = at::cuda::getCurrentCUDABlasHandle();
+
+    auto c_gu_f32 = torch::empty({M64, N_gu}, x_fp16.options().dtype(at::kFloat));
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    TORCH_CHECK(
+        cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            static_cast<int>(N_gu), static_cast<int>(M64), static_cast<int>(K64),
+            &one,
+            b_gu_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            x_fp16.data_ptr<at::Half>(), CUDA_R_16F, static_cast<int>(K64),
+            &zero,
+            c_gu_f32.data_ptr<float>(), CUDA_R_32F, static_cast<int>(N_gu),
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+        "cublasGemmEx failed in turing_bf16_gate_up_swiglu_pack_prepacked_x");
+
+    auto out_fp16 = torch::empty({M64, mlp64}, x_fp16.options().dtype(at::kHalf));
+    auto out_scales = torch::empty({M64}, x_fp16.options().dtype(at::kFloat));
+
+    const float* c_ptr = c_gu_f32.data_ptr<float>();
+    const float* sa_ptr = s_x.data_ptr<float>();
+    const float* sb_ptr = s_b_gu.data_ptr<float>();
+    half* out_ptr = reinterpret_cast<half*>(out_fp16.data_ptr<at::Half>());
+    float* sout_ptr = out_scales.data_ptr<float>();
+
+    const bool aligned8 = ((mlp64 % 8) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(c_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(sb_ptr) % 16u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out_ptr) % 16u) == 0u);
+
+    if (aligned8 && mlp64 <= 4096) {
+        rescale_swiglu_rowscale_pack_reg_kernel<256, 2><<<static_cast<unsigned int>(M64), 256, 0, stream>>>(
+            c_ptr, sa_ptr, sb_ptr, bias_ptr, bias_dt, out_ptr, sout_ptr, M64, mlp64);
+    } else if (aligned8 && mlp64 <= 16384) {
+        rescale_swiglu_rowscale_pack_reg_kernel<512, 4><<<static_cast<unsigned int>(M64), 512, 0, stream>>>(
+            c_ptr, sa_ptr, sb_ptr, bias_ptr, bias_dt, out_ptr, sout_ptr, M64, mlp64);
+    } else {
+        rescale_swiglu_rowscale_pack_stream_kernel<<<static_cast<unsigned int>(M64), 256, 0, stream>>>(
+            c_ptr, sa_ptr, sb_ptr, bias_ptr, bias_dt, out_ptr, sout_ptr, M64, mlp64);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {out_fp16, out_scales};
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("turing_bf16_gemm", &turing_bf16_gemm, "SM 7.5 micro-scaled BF16 Tensor Core GEMM");
     m.def(
@@ -2420,4 +3994,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("turing_bf16_gemm_prepacked_b", &turing_bf16_gemm_prepacked_b, "SM 7.5 GEMM against prepacked BF16 weight");
     m.def("turing_bf16_lora_linear_fwd", &turing_bf16_lora_linear_fwd, "SM 7.5 shared-scale BF16 Tensor Core LoRA forward");
     m.def("turing_bf16_lora_linear_bwd", &turing_bf16_lora_linear_bwd, "SM 7.5 shared-scale BF16 Tensor Core LoRA backward");
+    m.def("pack_bf16_rowscale_ext", &pack_bf16_rowscale_ext, "Lossless 2^E per-row BF16 -> FP16 pack");
+    m.def("fused_rmsnorm_pack_bf16_ext", &fused_rmsnorm_pack_bf16_ext, "Single-pass BF16 RMSNorm + 2^E row-shift pack");
+    m.def("fused_residual_rmsnorm_pack_bf16_ext", &fused_residual_rmsnorm_pack_bf16_ext, "Single-pass BF16 Residual-Add + RMSNorm + 2^E row-shift pack");
+    m.def("fused_swiglu_pack_bf16_ext", &fused_swiglu_pack_bf16_ext, "Single-pass BF16 SwiGLU + 2^E row-shift pack");
+    m.def("fused_transpose_bhsd_pack_bf16_ext", &fused_transpose_bhsd_pack_bf16_ext, "Single-pass [B,H,S,D]->[B,S,H*D] transpose + 2^E row-shift pack");
+    m.def("turing_bf16_linear_prepacked_x_ext", &turing_bf16_linear_prepacked_x_ext, "SM 7.5 BF16 Linear from pre-packed (x_fp16, s_x)");
+    m.def("turing_bf16_qkv_prepacked_x_ext", &turing_bf16_qkv_prepacked_x_ext, "SM 7.5 fused QKV Linear from pre-packed (x_fp16, s_x)");
+    m.def("turing_bf16_gate_up_swiglu_pack_prepacked_x_ext", &turing_bf16_gate_up_swiglu_pack_prepacked_x_ext, "SM 7.5 fused Gate+Up GEMM + SwiGLU + 2^E pack");
 }

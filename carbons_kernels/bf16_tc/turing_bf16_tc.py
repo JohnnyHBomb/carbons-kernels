@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -125,8 +126,25 @@ def turing_bf16_gemm_prepacked_b(
     packed: PrepackedBF16Weight,
     forward_nt: bool = True,
     out_dtype: OutDtype = "bf16",
+    *,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run A @ W.T (forward_nt=True) or dY @ W (forward_nt=False) against a prepacked frozen BF16 weight."""
+    if bias is not None or residual is not None:
+        if packed.mode != "rowcol_cublas":
+            raise ValueError("bias/residual epilogue requires PrepackedBF16Weight(mode='rowcol_cublas')")
+        a_c = a if a.is_contiguous() else a.contiguous()
+        a_fp16, s_a = pack_bf16_rowscale(a_c)
+        return turing_bf16_linear_prepacked_x(
+            a_fp16,
+            s_a,
+            packed,
+            bias=bias,
+            residual=residual,
+            forward_nt=forward_nt,
+            out_dtype=out_dtype,
+        )
     ext = load_extension()
     if forward_nt:
         return ext.turing_bf16_gemm_prepacked_b(
@@ -136,6 +154,192 @@ def turing_bf16_gemm_prepacked_b(
     return ext.turing_bf16_gemm_prepacked_b(
         a, packed.w_nn_fp16, packed.s_w_nn, packed.k_in, False, packed.mode, out_dtype
     )
+
+
+def pack_bf16_rowscale(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Losslessly pack a BF16 tensor [..., K] into 2^E per-row-shifted `(x_fp16 [..., K], s_x [...])`."""
+    ext = load_extension()
+    x_c = x if x.is_contiguous() else x.contiguous()
+    return ext.pack_bf16_rowscale_ext(x_c)
+
+
+def fused_rmsnorm_pack_bf16(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass BF16 RMSNorm + exact 2^E per-row FP16 packing returning `(x_fp16, s_x)`."""
+    ext = load_extension()
+    x_c = x if x.is_contiguous() else x.contiguous()
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    return ext.fused_rmsnorm_pack_bf16_ext(x_c, w_c, float(eps))
+
+
+def fused_residual_rmsnorm_pack_bf16(
+    x: torch.Tensor,
+    residual_delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-pass `res = x + residual_delta` + BF16 RMSNorm + 2^E row-shift returning `(residual_out, x_fp16, s_x)`."""
+    ext = load_extension()
+    x_c = x if x.is_contiguous() else x.contiguous()
+    d_c = residual_delta if residual_delta.is_contiguous() else residual_delta.contiguous()
+    w_c = weight if weight.is_contiguous() else weight.contiguous()
+    return ext.fused_residual_rmsnorm_pack_bf16_ext(x_c, d_c, w_c, float(eps))
+
+
+def fused_swiglu_pack_bf16(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass BF16 SwiGLU (`silu(gate) * up`) + exact 2^E per-row FP16 packing returning `(act_fp16, s_act)`."""
+    ext = load_extension()
+    g_c = gate if gate.is_contiguous() else gate.contiguous()
+    u_c = up if up.is_contiguous() else up.contiguous()
+    return ext.fused_swiglu_pack_bf16_ext(g_c, u_c)
+
+
+def fused_transpose_bhsd_pack_bf16(
+    x_bhsd: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single-pass `[B, H, S, D] -> [B, S, H * D]` transpose + 2^E per-row FP16 packing returning `(x_fp16, s_x)`."""
+    ext = load_extension()
+    x_in = x_bhsd if x_bhsd.stride(-1) == 1 else x_bhsd.contiguous()
+    return ext.fused_transpose_bhsd_pack_bf16_ext(x_in)
+
+
+def turing_bf16_linear_prepacked_x(
+    x_fp16: torch.Tensor,
+    s_x: torch.Tensor,
+    packed: PrepackedBF16Weight,
+    *,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    forward_nt: bool = True,
+    out_dtype: OutDtype = "bf16",
+) -> torch.Tensor:
+    """Execute Linear GEMM directly from pre-packed `(x_fp16, s_x)` without re-packing activations."""
+    if packed.mode != "rowcol_cublas":
+        raise ValueError(
+            f"turing_bf16_linear_prepacked_x requires PrepackedBF16Weight(mode='rowcol_cublas'), got {packed.mode!r}"
+        )
+    if x_fp16.dim() < 2:
+        raise ValueError(f"Expected x_fp16.dim() >= 2, got {x_fp16.dim()}D")
+    orig_shape = x_fp16.shape
+    k_dim = orig_shape[-1]
+    x_2d = x_fp16.reshape(-1, k_dim)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    s_1d = s_x.reshape(-1)
+    if not s_1d.is_contiguous():
+        s_1d = s_1d.contiguous()
+    bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if bias is not None else None
+    n_target = packed.n_out if forward_nt else packed.k_in
+    res_2d = None
+    if residual is not None:
+        res_2d = residual.reshape(-1, n_target)
+        if not res_2d.is_contiguous():
+            res_2d = res_2d.contiguous()
+
+    ext = load_extension()
+    if forward_nt:
+        out_2d = ext.turing_bf16_linear_prepacked_x_ext(
+            x_2d, s_1d, packed.w_nt_fp16, packed.s_w_nt, bias_c, res_2d, True, out_dtype
+        )
+    else:
+        _require_bwd_weights(packed, "turing_bf16_linear_prepacked_x(..., forward_nt=False)")
+        assert packed.w_nn_fp16 is not None and packed.s_w_nn is not None
+        out_2d = ext.turing_bf16_linear_prepacked_x_ext(
+            x_2d, s_1d, packed.w_nn_fp16, packed.s_w_nn, bias_c, res_2d, False, out_dtype
+        )
+    return out_2d.view(*orig_shape[:-1], n_target)
+
+
+def concat_prepacked_bf16_weights(weights: Sequence[PrepackedBF16Weight]) -> PrepackedBF16Weight:
+    """Concatenate row-scaled `PrepackedBF16Weight` projections along `N_out` (e.g. Q+K+V or Gate+Up)."""
+    if len(weights) < 1:
+        raise ValueError("weights must be non-empty")
+    k_in = weights[0].k_in
+    for p in weights:
+        if p.mode != "rowcol_cublas":
+            raise ValueError(f"concat_prepacked_bf16_weights requires mode='rowcol_cublas', got {p.mode!r}")
+        if p.k_in != k_in:
+            raise ValueError(f"k_in mismatch: {p.k_in} != {k_in}")
+    w_nt = torch.cat([p.w_nt_fp16 for p in weights], dim=0).contiguous()
+    s_nt = torch.cat([p.s_w_nt for p in weights], dim=0).contiguous()
+    return PrepackedBF16Weight(
+        n_out=int(w_nt.shape[0]),
+        k_in=k_in,
+        mode="rowcol_cublas",
+        w_nt_fp16=w_nt,
+        s_w_nt=s_nt,
+        w_nn_fp16=None,
+        s_w_nn=None,
+    )
+
+
+def turing_bf16_qkv_prepacked_x(
+    x_fp16: torch.Tensor,
+    s_x: torch.Tensor,
+    packed_qkv: PrepackedBF16Weight,
+    qkv_sizes: tuple[int, int, int],
+    *,
+    bias_qkv: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused QKV GEMM + split rescale epilogue from pre-packed `(x_fp16, s_x)`."""
+    if packed_qkv.mode != "rowcol_cublas":
+        raise ValueError("turing_bf16_qkv_prepacked_x requires PrepackedBF16Weight(mode='rowcol_cublas')")
+    if x_fp16.dim() < 2:
+        raise ValueError(f"Expected x_fp16.dim() >= 2, got {x_fp16.dim()}D")
+    n0, n1, n2 = int(qkv_sizes[0]), int(qkv_sizes[1]), int(qkv_sizes[2])
+    orig_shape = x_fp16.shape
+    x_2d = x_fp16.reshape(-1, orig_shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    s_1d = s_x.reshape(-1)
+    if not s_1d.is_contiguous():
+        s_1d = s_1d.contiguous()
+    bias_c = (bias_qkv if bias_qkv.is_contiguous() else bias_qkv.contiguous()) if bias_qkv is not None else None
+    ext = load_extension()
+    q_2d, k_2d, v_2d = ext.turing_bf16_qkv_prepacked_x_ext(
+        x_2d, s_1d, packed_qkv.w_nt_fp16, packed_qkv.s_w_nt, bias_c, n0, n1, n2
+    )
+    prefix = orig_shape[:-1]
+    return q_2d.view(*prefix, n0), k_2d.view(*prefix, n1), v_2d.view(*prefix, n2)
+
+
+def turing_bf16_gate_up_swiglu_pack_prepacked_x(
+    x_fp16: torch.Tensor,
+    s_x: torch.Tensor,
+    packed_gate_up: PrepackedBF16Weight,
+    *,
+    bias_gate_up: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run fused `[2*mlp, K]` Gate+Up GEMM + single-pass SwiGLU + 2^E row-shift returning `(mlp_fp16, s_mlp)`."""
+    if packed_gate_up.mode != "rowcol_cublas":
+        raise ValueError("turing_bf16_gate_up_swiglu_pack_prepacked_x requires mode='rowcol_cublas'")
+    if x_fp16.dim() < 2:
+        raise ValueError(f"Expected x_fp16.dim() >= 2, got {x_fp16.dim()}D")
+    orig_shape = x_fp16.shape
+    x_2d = x_fp16.reshape(-1, orig_shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    s_1d = s_x.reshape(-1)
+    if not s_1d.is_contiguous():
+        s_1d = s_1d.contiguous()
+    bias_c = (
+        (bias_gate_up if bias_gate_up.is_contiguous() else bias_gate_up.contiguous())
+        if bias_gate_up is not None
+        else None
+    )
+    ext = load_extension()
+    mlp_2d, s_mlp_1d = ext.turing_bf16_gate_up_swiglu_pack_prepacked_x_ext(
+        x_2d, s_1d, packed_gate_up.w_nt_fp16, packed_gate_up.s_w_nt, bias_c
+    )
+    prefix = orig_shape[:-1]
+    mlp_dim = packed_gate_up.n_out // 2
+    return mlp_2d.view(*prefix, mlp_dim), s_mlp_1d.view(*prefix)
 
 
 class TuringBF16FrozenLinearFunction(torch.autograd.Function):

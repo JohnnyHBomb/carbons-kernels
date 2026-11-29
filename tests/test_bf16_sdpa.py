@@ -386,6 +386,41 @@ class TestBF16SDPANumericalParity(unittest.TestCase):
         self.assertEqual(int((~torch.isfinite(w_norm1.grad)).sum().item()), 0)
         self.assertEqual(int((~torch.isfinite(w_norm2.grad)).sum().item()), 0)
 
+    def test_rmsnorm_and_swiglu_align_bit_exact_with_bf16_tc_fused_pack(self) -> None:
+        from carbons_kernels.bf16_tc import (
+            fused_residual_rmsnorm_pack_bf16,
+            fused_rmsnorm_pack_bf16,
+            fused_swiglu_pack_bf16,
+            pack_bf16_rowscale,
+        )
+
+        x = torch.randn(2, 128, 4096, device=self.device, dtype=torch.bfloat16)
+        d = torch.randn(2, 128, 4096, device=self.device, dtype=torch.bfloat16)
+        w = torch.randn(4096, device=self.device, dtype=torch.bfloat16)
+        x[0, 3, :8] = 8.0e4
+        d[1, 7, :8] = -8.0e4
+
+        ref_x1, ref_s1 = pack_bf16_rowscale(turing_bf16_rmsnorm(x, w, 1e-6))
+        got_x1, got_s1 = fused_rmsnorm_pack_bf16(x, w, 1e-6)
+        self.assertTrue(torch.equal(got_x1, ref_x1))
+        self.assertTrue(torch.equal(got_s1, ref_s1))
+
+        res_ref = x + d
+        ref_x2, ref_s2 = pack_bf16_rowscale(turing_bf16_rmsnorm(res_ref, w, 1e-6))
+        got_res, got_x2, got_s2 = fused_residual_rmsnorm_pack_bf16(x, d, w, 1e-6)
+        self.assertTrue(torch.equal(got_res, res_ref))
+        self.assertTrue(torch.equal(got_x2, ref_x2))
+        self.assertTrue(torch.equal(got_s2, ref_s2))
+
+        g = torch.randn(1, 128, 11008, device=self.device, dtype=torch.bfloat16)
+        u = torch.randn(1, 128, 11008, device=self.device, dtype=torch.bfloat16)
+        g[0, 5, :8] = 10.0
+        u[0, 5, :8] = 8.0e4
+        ref_act, ref_sa = pack_bf16_rowscale(turing_bf16_swiglu(g, u))
+        got_act, got_sa = fused_swiglu_pack_bf16(g, u)
+        self.assertTrue(torch.equal(got_act, ref_act))
+        self.assertTrue(torch.equal(got_sa, ref_sa))
+
 
 if __name__ == "__main__":
     unittest.main()

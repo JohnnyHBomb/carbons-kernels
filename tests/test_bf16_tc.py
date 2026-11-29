@@ -17,11 +17,20 @@ from carbons_kernels.bf16_tc import (
     TuringBF16LinearFunction,
     TuringBF16LoRAAdapterFunction,
     TuringBF16LoRALinear,
+    concat_prepacked_bf16_weights,
+    fused_residual_rmsnorm_pack_bf16,
+    fused_rmsnorm_pack_bf16,
+    fused_swiglu_pack_bf16,
+    fused_transpose_bhsd_pack_bf16,
     load_extension,
+    pack_bf16_rowscale,
     prepack_bf16_weight,
+    turing_bf16_gate_up_swiglu_pack_prepacked_x,
     turing_bf16_gemm,
     turing_bf16_gemm_prepacked_b,
+    turing_bf16_linear_prepacked_x,
     turing_bf16_lora_adapter,
+    turing_bf16_qkv_prepacked_x,
 )
 from carbons_kernels.common.bench_harness import compute_parity
 from carbons_kernels.common.sass_audit import audit_so_file
@@ -43,6 +52,15 @@ class TestBF16TCCpuAndSass(unittest.TestCase):
         self.assertTrue(callable(prepack_bf16_weight))
         self.assertTrue(callable(turing_bf16_gemm_prepacked_b))
         self.assertTrue(callable(turing_bf16_lora_adapter))
+        self.assertTrue(callable(pack_bf16_rowscale))
+        self.assertTrue(callable(fused_rmsnorm_pack_bf16))
+        self.assertTrue(callable(fused_residual_rmsnorm_pack_bf16))
+        self.assertTrue(callable(fused_swiglu_pack_bf16))
+        self.assertTrue(callable(fused_transpose_bhsd_pack_bf16))
+        self.assertTrue(callable(turing_bf16_linear_prepacked_x))
+        self.assertTrue(callable(concat_prepacked_bf16_weights))
+        self.assertTrue(callable(turing_bf16_qkv_prepacked_x))
+        self.assertTrue(callable(turing_bf16_gate_up_swiglu_pack_prepacked_x))
         self.assertTrue(issubclass(TuringBF16FrozenLinearFunction, torch.autograd.Function))
         self.assertTrue(issubclass(TuringBF16LinearFunction, torch.autograd.Function))
         self.assertTrue(issubclass(TuringBF16FrozenLoRAFunction, torch.autograd.Function))
@@ -231,6 +249,173 @@ class TestBF16TCGpuQualification(unittest.TestCase):
         for t in (y, x.grad, lora_mod.lora_a.grad, lora_mod.lora_b.grad):
             self.assertIsNotNone(t)
             self.assertEqual(int((~torch.isfinite(t.float())).sum().item()), 0)
+
+    def test_fused_rmsnorm_and_residual_rmsnorm_pack_bit_exact_and_outliers(self) -> None:
+        from carbons_kernels.bf16_sdpa import turing_bf16_rmsnorm
+
+        shapes = [
+            (2, 256, 3072),
+            (1, 512, 4096),
+            (2, 64, 12288),
+            (3, 37, 1540),
+            (1, 1, 80640),
+            (80000, 1024),
+        ]
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                cols = shape[-1]
+                x = torch.randn(*shape, device=self.device, dtype=torch.bfloat16)
+                delta = torch.randn(*shape, device=self.device, dtype=torch.bfloat16)
+                w = torch.randn(cols, device=self.device, dtype=torch.bfloat16)
+                # Inject ±8e4 outliers exceeding FP16 max 65,504
+                x.reshape(-1, cols)[0, : min(8, cols)] = 8.0e4
+                delta.reshape(-1, cols)[-1, : min(8, cols)] = -8.0e4
+                w[: min(4, cols)] = 2.5e4
+
+                h_unfused = turing_bf16_rmsnorm(x, w, 1e-6)
+                ref_fp16, ref_sx = pack_bf16_rowscale(h_unfused)
+                got_fp16, got_sx = fused_rmsnorm_pack_bf16(x, w, 1e-6)
+
+                self.assertEqual(int((~torch.isfinite(got_fp16.float())).sum().item()), 0)
+                self.assertEqual(int((~torch.isfinite(got_sx)).sum().item()), 0)
+                self.assertTrue(torch.equal(got_fp16, ref_fp16))
+                self.assertTrue(torch.equal(got_sx, ref_sx))
+
+                res_unfused = x + delta
+                h2_unfused = turing_bf16_rmsnorm(res_unfused, w, 1e-6)
+                ref2_fp16, ref2_sx = pack_bf16_rowscale(h2_unfused)
+                got_res, got2_fp16, got2_sx = fused_residual_rmsnorm_pack_bf16(x, delta, w, 1e-6)
+
+                self.assertEqual(int((~torch.isfinite(got_res.float())).sum().item()), 0)
+                self.assertEqual(int((~torch.isfinite(got2_fp16.float())).sum().item()), 0)
+                self.assertTrue(torch.equal(got_res, res_unfused))
+                self.assertTrue(torch.equal(got2_fp16, ref2_fp16))
+                self.assertTrue(torch.equal(got2_sx, ref2_sx))
+
+                del x, delta, w, h_unfused, ref_fp16, got_fp16, res_unfused, h2_unfused, ref2_fp16, got_res, got2_fp16
+            torch.cuda.empty_cache()
+
+        # All-zero row safety
+        x_zero = torch.zeros(4, 1024, device=self.device, dtype=torch.bfloat16)
+        w_one = torch.ones(1024, device=self.device, dtype=torch.bfloat16)
+        zf, zs = fused_rmsnorm_pack_bf16(x_zero, w_one, 1e-6)
+        self.assertEqual(int((~torch.isfinite(zf.float())).sum().item()), 0)
+        self.assertTrue(torch.all(zs == 0.0))
+
+    def test_fused_swiglu_and_transpose_bhsd_pack_bit_exact_and_outliers(self) -> None:
+        from carbons_kernels.bf16_sdpa import turing_bf16_swiglu
+
+        for shape in ((1, 256, 3072), (1, 256, 11008), (1, 128, 12288), (1, 64, 16384), (2, 33, 1027), (1, 80640), (80000, 1024)):
+            with self.subTest(swiglu_shape=shape):
+                cols = shape[-1]
+                g = torch.randn(*shape, device=self.device, dtype=torch.bfloat16)
+                u = torch.randn(*shape, device=self.device, dtype=torch.bfloat16)
+                g.reshape(-1, cols)[0, : min(8, cols)] = 12.0
+                u.reshape(-1, cols)[0, : min(8, cols)] = 8.0e4
+                g.reshape(-1, cols)[-1, : min(8, cols)] = -8.0e4
+                u.reshape(-1, cols)[-1, : min(8, cols)] = 8.0e4
+
+                act_unfused = turing_bf16_swiglu(g, u)
+                ref_fp16, ref_s = pack_bf16_rowscale(act_unfused)
+                got_fp16, got_s = fused_swiglu_pack_bf16(g, u)
+
+                self.assertEqual(int((~torch.isfinite(got_fp16.float())).sum().item()), 0)
+                self.assertEqual(int((~torch.isfinite(got_s)).sum().item()), 0)
+                self.assertTrue(torch.equal(got_fp16, ref_fp16))
+                self.assertTrue(torch.equal(got_s, ref_s))
+                del g, u, act_unfused, ref_fp16, got_fp16
+            torch.cuda.empty_cache()
+
+        for b, h, s, d in ((1, 32, 512, 128), (2, 24, 257, 128), (2, 16, 129, 64)):
+            with self.subTest(bhsd=(b, h, s, d)):
+                x_bhsd = torch.randn(b, h, s, d, device=self.device, dtype=torch.bfloat16)
+                x_bhsd[0, 0, 3, :8] = 8.0e4
+                flat_ref = x_bhsd.transpose(1, 2).contiguous().view(b, s, h * d)
+                ref_fp16, ref_s = pack_bf16_rowscale(flat_ref)
+                got_fp16, got_s = fused_transpose_bhsd_pack_bf16(x_bhsd)
+                self.assertTrue(torch.equal(got_fp16, ref_fp16))
+                self.assertTrue(torch.equal(got_s, ref_s))
+
+    def test_prepacked_x_linear_qkv_gate_up_and_s4_block_parity(self) -> None:
+        from carbons_kernels.bf16_sdpa import turing_bf16_rmsnorm, turing_bf16_rope, turing_bf16_swiglu
+        from carbons_kernels.sage_sm75 import turing_sage_attention
+
+        bsz, s_len, h_q, h_kv, d, mlp = 1, 256, 32, 8, 128, 11008
+        hidden = h_q * d
+        x = torch.randn(bsz, s_len, hidden, device=self.device, dtype=torch.bfloat16)
+        x[:, 5, :16] = 8.0e4
+        x[:, 19, :16] = -8.0e4
+        w_n1 = torch.ones(hidden, device=self.device, dtype=torch.bfloat16)
+        w_n2 = torch.ones(hidden, device=self.device, dtype=torch.bfloat16)
+        angles = torch.randn(s_len, d, device=self.device, dtype=torch.float32)
+        cos = torch.cos(angles).to(torch.bfloat16).contiguous()
+        sin = torch.sin(angles).to(torch.bfloat16).contiguous()
+
+        def _mk_w(n_out: int, k_in: int) -> PrepackedBF16Weight:
+            w = (torch.randn(n_out, k_in, device=self.device, dtype=torch.float32) * (1.0 / (k_in**0.5))).to(
+                torch.bfloat16
+            )
+            return prepack_bf16_weight(w, mode="rowcol_cublas", include_bwd=False)
+
+        p_q = _mk_w(h_q * d, hidden)
+        p_k = _mk_w(h_kv * d, hidden)
+        p_v = _mk_w(h_kv * d, hidden)
+        p_o = _mk_w(hidden, h_q * d)
+        p_gate = _mk_w(mlp, hidden)
+        p_up = _mk_w(mlp, hidden)
+        p_down = _mk_w(hidden, mlp)
+
+        # Unfused S4_woven_bf16 reference
+        h1 = turing_bf16_rmsnorm(x, w_n1, 1e-6)
+        q0 = turing_bf16_gemm_prepacked_b(h1.view(-1, hidden), p_q, True, "bf16").view(bsz, s_len, h_q, d).transpose(1, 2)
+        k0 = turing_bf16_gemm_prepacked_b(h1.view(-1, hidden), p_k, True, "bf16").view(bsz, s_len, h_kv, d).transpose(1, 2)
+        v0 = turing_bf16_gemm_prepacked_b(h1.view(-1, hidden), p_v, True, "bf16").view(bsz, s_len, h_kv, d).transpose(1, 2)
+        attn0 = turing_sage_attention(turing_bf16_rope(q0, cos, sin), turing_bf16_rope(k0, cos, sin), v0, is_causal=True, smooth_k=True)
+        attn_flat0 = attn0.transpose(1, 2).contiguous().view(bsz, s_len, hidden)
+        res0 = x + turing_bf16_gemm_prepacked_b(attn_flat0.view(-1, hidden), p_o, True, "bf16").view(bsz, s_len, hidden)
+        h2 = turing_bf16_rmsnorm(res0, w_n2, 1e-6)
+        g0 = turing_bf16_gemm_prepacked_b(h2.view(-1, hidden), p_gate, True, "bf16").view(bsz, s_len, mlp)
+        u0 = turing_bf16_gemm_prepacked_b(h2.view(-1, hidden), p_up, True, "bf16").view(bsz, s_len, mlp)
+        act0 = turing_bf16_swiglu(g0, u0)
+        out_s4 = res0 + turing_bf16_gemm_prepacked_b(act0.view(-1, mlp), p_down, True, "bf16").view(bsz, s_len, hidden)
+
+        # Fused shared-x path (individual weights -> bit-for-bit identical to S4!)
+        x1_fp16, s_x1 = fused_rmsnorm_pack_bf16(x, w_n1, 1e-6)
+        q1 = turing_bf16_linear_prepacked_x(x1_fp16, s_x1, p_q).view(bsz, s_len, h_q, d).transpose(1, 2)
+        k1 = turing_bf16_linear_prepacked_x(x1_fp16, s_x1, p_k).view(bsz, s_len, h_kv, d).transpose(1, 2)
+        v1 = turing_bf16_linear_prepacked_x(x1_fp16, s_x1, p_v).view(bsz, s_len, h_kv, d).transpose(1, 2)
+        attn1 = turing_sage_attention(turing_bf16_rope(q1, cos, sin), turing_bf16_rope(k1, cos, sin), v1, is_causal=True, smooth_k=True)
+        attn_fp16, s_attn = fused_transpose_bhsd_pack_bf16(attn1)
+        res1 = turing_bf16_linear_prepacked_x(attn_fp16, s_attn, p_o, residual=x)
+        x2_fp16, s_x2 = fused_rmsnorm_pack_bf16(res1, w_n2, 1e-6)
+        g1 = turing_bf16_linear_prepacked_x(x2_fp16, s_x2, p_gate)
+        u1 = turing_bf16_linear_prepacked_x(x2_fp16, s_x2, p_up)
+        mlp_fp16, s_mlp = fused_swiglu_pack_bf16(g1, u1)
+        out_shared = turing_bf16_linear_prepacked_x(mlp_fp16, s_mlp, p_down, residual=res1)
+
+        self.assertEqual(int((~torch.isfinite(out_shared.float())).sum().item()), 0)
+        self.assertTrue(torch.equal(out_shared, out_s4))
+
+        # Fused multi-projection QKV + Gate-Up-SwiGLU-Pack path
+        p_qkv = concat_prepacked_bf16_weights([p_q, p_k, p_v])
+        p_gu = concat_prepacked_bf16_weights([p_gate, p_up])
+        qf, kf, vf = turing_bf16_qkv_prepacked_x(x1_fp16, s_x1, p_qkv, (h_q * d, h_kv * d, h_kv * d))
+        attn2 = turing_sage_attention(
+            turing_bf16_rope(qf.view(bsz, s_len, h_q, d).transpose(1, 2), cos, sin),
+            turing_bf16_rope(kf.view(bsz, s_len, h_kv, d).transpose(1, 2), cos, sin),
+            vf.view(bsz, s_len, h_kv, d).transpose(1, 2),
+            is_causal=True,
+            smooth_k=True,
+        )
+        attn2_fp16, s_attn2 = fused_transpose_bhsd_pack_bf16(attn2)
+        o2 = turing_bf16_linear_prepacked_x(attn2_fp16, s_attn2, p_o)
+        res2, x2b_fp16, s_x2b = fused_residual_rmsnorm_pack_bf16(x, o2, w_n2, 1e-6)
+        mlp2_fp16, s_mlp2 = turing_bf16_gate_up_swiglu_pack_prepacked_x(x2b_fp16, s_x2b, p_gu)
+        out_fused = turing_bf16_linear_prepacked_x(mlp2_fp16, s_mlp2, p_down, residual=res2)
+
+        pm_fused = compute_parity(out_fused, out_s4)
+        self.assertEqual(pm_fused.non_finite, 0)
+        self.assertLess(pm_fused.rel_frob, 5e-4)
 
 
 if __name__ == "__main__":

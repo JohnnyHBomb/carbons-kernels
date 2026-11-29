@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
 import shutil
 from pathlib import Path
@@ -11,7 +12,7 @@ import torch
 import torch.nn as nn
 from torch.utils.cpp_extension import load
 
-Mode = Literal["auto", "fused", "cublas"]
+Mode = Literal["auto", "fused", "fused_rowscale", "cublas"]
 OutDtype = Literal["fp16", "bf16", "fp32"]
 WeightScaleGranularity = Literal["per_tensor", "per_channel", "block128", "group128"]
 ActQuantMode = Literal["none", "per_tensor", "per_token", "block128"]
@@ -160,13 +161,23 @@ def _is_block128_scale(scale: torch.Tensor | float | None, outer_dim: int, k_dim
     return (s0 in (outer_dim, ceil_outer) and s1 == num_kb) or (s1 in (outer_dim, ceil_outer) and s0 == num_kb)
 
 
-def _select_auto_outer_mode(m: int, a_dtype: torch.dtype) -> str:
-    # Measured SM 7.5 crossover:
-    # - BF16 W8A16: fused wins for M <= 64 (1.26x-2.84x); cublas wins for M >= 128 (up to 74 TFLOPS).
-    # - FP16 W8A16 & FP8 W8A8: fused wins for M <= 256 (1.18x-2.81x); cublas wins for M >= 512.
+def _select_auto_outer_mode(m: int, a_dtype: torch.dtype, n: int = 0, k: int = 0) -> str:
+    # Measured SM 7.5 TITAN RTX crossover across LLM (4096x4096, 11008x4096, 4096x11008)
+    # and Video DiT (3072x3072, 12288x3072, 3072x12288, 16384x4096, 4096x16384) shapes:
+    # - BF16 W8A16:
+    #   * m <= 16 and n < 8192: BM=16 fused kernel wins in a single launch with zero intermediate buffer.
+    #   * m <= max_fused_m (and either m >= 17 or n >= 8192): fused_rowscale (single-pass 2^E BF16->FP16
+    #     row-shift + A_FP16 fused TC kernel) eliminates redundant per-CTA/per-K-tile BF16 micro-scaling
+    #     across wide N grids and beats both raw BF16 fused (1.33x-2.09x) and cuBLAS (1.14x-2.90x).
+    #   * m > max_fused_m: SWAR unpack + cublasGemmEx wins on high-M prefill/DiT shapes (m > 128 when
+    #     K >= 12288 and N <= 3072 where weight unpack is small; m > 256 otherwise).
+    # - FP16 W8A16 & FP8 W8A8: A_FP16/A_FP8 fused wins through max_fused_m; cublas wins above.
+    max_fused_m = 128 if (k >= 12288 and 0 < n <= 3072) else 256
     if a_dtype == torch.bfloat16:
-        return "fused" if m <= 64 else "cublas"
-    return "fused" if m <= 256 else "cublas"
+        if m <= 16 and (n == 0 or n < 8192):
+            return "fused"
+        return "fused_rowscale" if m <= max_fused_m else "cublas"
+    return "fused" if m <= max_fused_m else "cublas"
 
 
 def _select_auto_block128_mode(m: int, out_dtype: OutDtype) -> str:
@@ -186,11 +197,13 @@ def _normalize_outer_scale(
         return None, 1.0
     if isinstance(scale, (int, float)):
         return None, float(scale)
+    if scale.numel() == expected_len:
+        s_1d = scale.reshape(expected_len)
+        if s_1d.dtype != torch.float32:
+            s_1d = s_1d.float()
+        return (s_1d if s_1d.is_contiguous() else s_1d.contiguous()), 1.0
     if scale.numel() == 1:
         return None, float(scale.item())
-    if scale.numel() == expected_len:
-        s_1d = scale.reshape(expected_len).float()
-        return (s_1d if s_1d.is_contiguous() else s_1d.contiguous()), 1.0
     raise ValueError(f"{name} shape {tuple(scale.shape)} is incompatible with outer dimension {expected_len}")
 
 
@@ -203,8 +216,10 @@ def turing_fp8_gemm(
     transpose_b: bool = False,
     mode: Mode = "auto",
     out_dtype: OutDtype = "bf16",
+    *,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute C = (A * scale_a) @ (B * scale_b) [+ bias] (or B.T if transpose_b=True) on SM 7.5 Tensor Cores.
+    """Compute C = (A * scale_a) @ (B * scale_b) [+ bias] [+ residual] (or B.T if transpose_b=True) on SM 7.5.
 
     Supports:
     - W8A8 (`float8_e4m3fn` / `float8_e5m2` x `float8_e4m3fn` / `float8_e5m2`)
@@ -223,6 +238,12 @@ def turing_fp8_gemm(
 
     m_dim = a_2d.shape[0]
     n_dim = b_2d.shape[0] if transpose_b else b_2d.shape[1]
+
+    res_2d = None
+    if residual is not None:
+        res_2d = residual.reshape(m_dim, n_dim)
+        if not res_2d.is_contiguous():
+            res_2d = res_2d.contiguous()
 
     if isinstance(scale_a, torch.Tensor) and a.dim() > 2 and scale_a.shape[:-1] == orig_a_shape[:-1]:
         scale_a = scale_a.reshape(m_dim, scale_a.shape[-1])
@@ -254,6 +275,7 @@ def turing_fp8_gemm(
             transpose_b=transpose_b,
             mode=mode,
             out_dtype=out_dtype,
+            residual=res_2d,
         )
         return out_2d.reshape(*orig_a_shape[:-1], n_dim)
 
@@ -261,7 +283,7 @@ def turing_fp8_gemm(
     sb_vec, alpha_b = _normalize_outer_scale(scale_b, n_dim, "scale_b")
     bias_f32 = _normalize_bias(bias, n_dim)
 
-    resolved_mode = _select_auto_outer_mode(m_dim, a_2d.dtype) if mode == "auto" else mode
+    resolved_mode = _select_auto_outer_mode(m_dim, a_2d.dtype, n_dim, k_dim) if mode == "auto" else mode
     ext = load_extension()
     out_2d = ext.turing_fp8_gemm_ext(
         a_2d,
@@ -274,6 +296,7 @@ def turing_fp8_gemm(
         transpose_b,
         resolved_mode,
         out_dtype,
+        res_2d,
     )
     return out_2d.reshape(*orig_a_shape[:-1], n_dim)
 
@@ -287,6 +310,8 @@ def turing_fp8_block128_gemm(
     transpose_b: bool = False,
     mode: Mode = "auto",
     out_dtype: OutDtype = "bf16",
+    *,
+    residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute DeepSeek/FP8-standard 1x128 / 128x128 block-scaled GEMM on SM 7.5 Tensor Cores."""
     if a.dim() < 2 or b.dim() != 2:
@@ -319,17 +344,19 @@ def turing_fp8_block128_gemm(
     elif isinstance(scale_a, (int, float)):
         a_scale_mode = 0
         alpha_a = float(scale_a)
-    elif scale_a.numel() == 1 and not (m_dim == 1 and num_kb == 1 and scale_a.dim() == 2):
-        a_scale_mode = 0
-        alpha_a = float(scale_a.item())
     elif scale_a.dim() == 2 and scale_a.shape == (m_dim, num_kb):
         a_scale_mode = 2
-        sa_f32 = scale_a.float()
+        sa_f32 = scale_a if scale_a.dtype == torch.float32 else scale_a.float()
         sa_tensor = sa_f32 if sa_f32.is_contiguous() else sa_f32.contiguous()
     elif scale_a.numel() == m_dim and (scale_a.dim() == 1 or scale_a.shape == (m_dim, 1)):
         a_scale_mode = 1
-        sa_f32 = scale_a.reshape(m_dim).float()
+        sa_f32 = scale_a.reshape(m_dim)
+        if sa_f32.dtype != torch.float32:
+            sa_f32 = sa_f32.float()
         sa_tensor = sa_f32 if sa_f32.is_contiguous() else sa_f32.contiguous()
+    elif scale_a.numel() == 1:
+        a_scale_mode = 0
+        alpha_a = float(scale_a.item())
     else:
         raise ValueError(
             f"scale_a shape {tuple(scale_a.shape)} must be scalar, ({m_dim},), or ({m_dim}, {num_kb})"
@@ -361,6 +388,12 @@ def turing_fp8_block128_gemm(
                 f"({num_kb}, {ceil_n128}) [128x128] or ({num_kb}, {n_dim}) [1x128]"
             )
 
+    res_2d = None
+    if residual is not None:
+        res_2d = residual.reshape(m_dim, n_dim)
+        if not res_2d.is_contiguous():
+            res_2d = res_2d.contiguous()
+
     bias_f32 = _normalize_bias(bias, n_dim)
     resolved_mode = _select_auto_block128_mode(m_dim, out_dtype) if mode == "auto" else mode
     ext = load_extension()
@@ -376,8 +409,49 @@ def turing_fp8_block128_gemm(
         transpose_b,
         resolved_mode,
         out_dtype,
+        res_2d,
     )
     return out_2d.reshape(*orig_a_shape[:-1], n_dim)
+
+
+def turing_fp8_linear_prepacked_x(
+    x_fp16: torch.Tensor,
+    s_x: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    weight_scale: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    residual: torch.Tensor | None = None,
+    scale_granularity: WeightScaleGranularity = "per_channel",
+    mode: Mode = "auto",
+    out_dtype: OutDtype = "bf16",
+) -> torch.Tensor:
+    """Execute FP8 W8A16 Linear directly from pre-packed 2^E `(x_fp16, s_x)` without input re-packing."""
+    if x_fp16.dtype != torch.float16:
+        raise ValueError(f"x_fp16 must be torch.float16, got {x_fp16.dtype}")
+    if scale_granularity in ("block128", "group128"):
+        return turing_fp8_block128_gemm(
+            x_fp16,
+            weight_fp8,
+            scale_a=s_x,
+            scale_b=weight_scale,
+            bias=bias,
+            transpose_b=True,
+            mode=mode,
+            out_dtype=out_dtype,
+            residual=residual,
+        )
+    return turing_fp8_gemm(
+        x_fp16,
+        weight_fp8,
+        scale_a=s_x,
+        scale_b=weight_scale,
+        bias=bias,
+        transpose_b=True,
+        mode=mode,
+        out_dtype=out_dtype,
+        residual=residual,
+    )
 
 
 def _quantize_activation(
@@ -619,12 +693,12 @@ class TuringFP8Linear(nn.Module):
             out_dtype=out_dtype,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, residual: torch.Tensor | None = None) -> torch.Tensor:
         resolved_out = _resolve_out_dtype(x, self.out_dtype)
         if torch.is_grad_enabled() and (
             x.requires_grad or (self.bias is not None and self.bias.requires_grad)
         ):
-            return TuringFP8FrozenLinearFunction.apply(
+            out = TuringFP8FrozenLinearFunction.apply(
                 x,
                 self.weight_fp8,
                 self.weight_scale,
@@ -635,6 +709,7 @@ class TuringFP8Linear(nn.Module):
                 self.mode,
                 resolved_out,
             )
+            return (out + residual) if residual is not None else out
 
         orig_shape = x.shape
         x_2d = x.reshape(-1, self.in_features)
@@ -651,6 +726,7 @@ class TuringFP8Linear(nn.Module):
                 transpose_b=True,
                 mode=self.mode,
                 out_dtype=resolved_out,
+                residual=residual,
             )
         else:
             out_2d = turing_fp8_gemm(
@@ -662,8 +738,32 @@ class TuringFP8Linear(nn.Module):
                 transpose_b=True,
                 mode=self.mode,
                 out_dtype=resolved_out,
+                residual=residual,
             )
         return out_2d.reshape(*orig_shape[:-1], self.out_features)
+
+    def forward_prepacked_x(
+        self,
+        x_fp16: torch.Tensor,
+        s_x: torch.Tensor,
+        *,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Forward pass consuming a shared 2^E pre-packed `(x_fp16, s_x)` buffer (`act_quant='none'`)."""
+        if self.act_quant != "none":
+            raise ValueError(f"forward_prepacked_x requires act_quant='none', got {self.act_quant!r}")
+        resolved_out: OutDtype = self.out_dtype if self.out_dtype is not None else "bf16"
+        return turing_fp8_linear_prepacked_x(
+            x_fp16,
+            s_x,
+            self.weight_fp8,
+            self.weight_scale,
+            bias=self.bias,
+            residual=residual,
+            scale_granularity=self.scale_granularity,
+            mode=self.mode,
+            out_dtype=resolved_out,
+        )
 
     def extra_repr(self) -> str:
         return (
@@ -671,3 +771,127 @@ class TuringFP8Linear(nn.Module):
             f"weight_dtype={self.weight_fp8.dtype}, scale_granularity={self.scale_granularity!r}, "
             f"act_quant={self.act_quant!r}, mode={self.mode!r}, bias={self.bias is not None}"
         )
+
+
+def concat_fp8_linear_weights(modules: Sequence[TuringFP8Linear]) -> TuringFP8Linear:
+    """Concatenate `TuringFP8Linear` projections along `out_features` (e.g. Q+K+V or Gate+Up) at 1 byte/param."""
+    if len(modules) < 1:
+        raise ValueError("modules must be non-empty")
+    first = modules[0]
+    in_f = first.in_features
+    gran = first.scale_granularity
+    if gran not in ("per_channel", "group128", "block128"):
+        raise ValueError(f"concat_fp8_linear_weights requires per_channel/group128/block128, got {gran!r}")
+    for m in modules:
+        if m.in_features != in_f or m.scale_granularity != gran or m.weight_fp8.dtype != first.weight_fp8.dtype:
+            raise ValueError("Incompatible TuringFP8Linear modules in concat_fp8_linear_weights")
+        if gran == "block128" and (m.out_features % 128) != 0 and m is not modules[-1]:
+            raise ValueError("block128 concatenation requires non-final out_features to be multiples of 128")
+
+    w_cat = torch.cat([m.weight_fp8 for m in modules], dim=0).contiguous()
+    s_cat = torch.cat([m.weight_scale for m in modules], dim=0).contiguous()
+    has_bias = any(m.bias is not None for m in modules)
+    if has_bias:
+        b_parts = [
+            m.bias.detach()
+            if m.bias is not None
+            else torch.zeros(m.out_features, device=w_cat.device, dtype=torch.float32)
+            for m in modules
+        ]
+        b_cat: torch.Tensor | None = torch.cat(b_parts, dim=0).contiguous()
+    else:
+        b_cat = None
+
+    return TuringFP8Linear(
+        in_features=in_f,
+        out_features=int(w_cat.shape[0]),
+        weight_fp8=w_cat,
+        weight_scale=s_cat,
+        bias=b_cat,
+        scale_granularity=gran,
+        act_quant=first.act_quant,
+        act_fp8_dtype=first.act_fp8_dtype,
+        mode=first.mode,
+        out_dtype=first.out_dtype,
+    )
+
+
+def turing_fp8_qkv_prepacked_x(
+    x_fp16: torch.Tensor,
+    s_x: torch.Tensor,
+    qkv_linear: TuringFP8Linear,
+    qkv_sizes: tuple[int, int, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused FP8 QKV projection from pre-packed `(x_fp16, s_x)`."""
+    if x_fp16.dim() < 2:
+        raise ValueError(f"Expected x_fp16.dim() >= 2, got {x_fp16.dim()}D")
+    n0, n1, n2 = int(qkv_sizes[0]), int(qkv_sizes[1]), int(qkv_sizes[2])
+    orig_shape = x_fp16.shape
+    x_2d = x_fp16.reshape(-1, orig_shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    m_dim = x_2d.shape[0]
+    n_tot = n0 + n1 + n2
+
+    resolved_mode = (
+        _select_auto_outer_mode(m_dim, torch.float16, n_tot, qkv_linear.in_features)
+        if qkv_linear.mode == "auto"
+        else qkv_linear.mode
+    )
+    if resolved_mode == "cublas" and qkv_linear.scale_granularity in ("per_channel", "per_tensor"):
+        s_1d = s_x.reshape(-1)
+        if not s_1d.is_contiguous():
+            s_1d = s_1d.contiguous()
+        sb_vec, alpha_b = _normalize_outer_scale(qkv_linear.weight_scale, n_tot, "weight_scale")
+        bias_f32 = _normalize_bias(qkv_linear.bias, n_tot)
+        ext = load_extension()
+        q_2d, k_2d, v_2d = ext.turing_fp8_qkv_cublas_prepacked_x_ext(
+            x_2d, s_1d, qkv_linear.weight_fp8, sb_vec, alpha_b, bias_f32, n0, n1, n2
+        )
+        prefix = orig_shape[:-1]
+        return q_2d.view(*prefix, n0), k_2d.view(*prefix, n1), v_2d.view(*prefix, n2)
+
+    qkv = qkv_linear.forward_prepacked_x(x_fp16, s_x)
+    q, k, v = qkv.split((n0, n1, n2), dim=-1)
+    return q.contiguous(), k.contiguous(), v.contiguous()
+
+
+def turing_fp8_gate_up_swiglu_pack_prepacked_x(
+    x_fp16: torch.Tensor,
+    s_x: torch.Tensor,
+    gate_up_linear: TuringFP8Linear,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run fused FP8 `[2*mlp, K]` Gate+Up + single-pass SwiGLU + 2^E row-shift returning `(mlp_fp16, s_mlp)`."""
+    if x_fp16.dim() < 2:
+        raise ValueError(f"Expected x_fp16.dim() >= 2, got {x_fp16.dim()}D")
+    orig_shape = x_fp16.shape
+    x_2d = x_fp16.reshape(-1, orig_shape[-1])
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    m_dim = x_2d.shape[0]
+    n_gu = gate_up_linear.out_features
+    mlp_dim = n_gu // 2
+
+    resolved_mode = (
+        _select_auto_outer_mode(m_dim, torch.float16, n_gu, gate_up_linear.in_features)
+        if gate_up_linear.mode == "auto"
+        else gate_up_linear.mode
+    )
+    if resolved_mode == "cublas" and gate_up_linear.scale_granularity in ("per_channel", "per_tensor"):
+        s_1d = s_x.reshape(-1)
+        if not s_1d.is_contiguous():
+            s_1d = s_1d.contiguous()
+        sb_vec, alpha_b = _normalize_outer_scale(gate_up_linear.weight_scale, n_gu, "weight_scale")
+        bias_f32 = _normalize_bias(gate_up_linear.bias, n_gu)
+        ext = load_extension()
+        mlp_2d, s_mlp_1d = ext.turing_fp8_gate_up_swiglu_pack_cublas_prepacked_x_ext(
+            x_2d, s_1d, gate_up_linear.weight_fp8, sb_vec, alpha_b, bias_f32
+        )
+        prefix = orig_shape[:-1]
+        return mlp_2d.view(*prefix, mlp_dim), s_mlp_1d.view(*prefix)
+
+    from carbons_kernels.bf16_tc import fused_swiglu_pack_bf16
+
+    gu = gate_up_linear.forward_prepacked_x(x_fp16, s_x)
+    gate, up = gu.split((mlp_dim, mlp_dim), dim=-1)
+    return fused_swiglu_pack_bf16(gate.contiguous(), up.contiguous())
