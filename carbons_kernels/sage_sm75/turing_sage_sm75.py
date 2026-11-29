@@ -1,10 +1,11 @@
-"""Python API for SM 7.5 (Turing) SageAttention-1 (`IMMA.8816.S8.S8` + `HMMA.1688.F32`)."""
+"""Python API for SM 7.5 (Turing) SageAttention-1, Incremental SageKVCache, and Split-KV Decode."""
 
 from __future__ import annotations
 
 import math
 import os
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -16,6 +17,7 @@ OutDtypeArg = Literal["fp16", "bf16", "fp32"] | torch.dtype | None
 _EXT = None
 _ROOT = Path(__file__).resolve().parent
 _CSRC = _ROOT / "csrc" / "sm75_sage_attn.cu"
+_UNINIT_SHIFT = -2147483648
 
 
 def _default_cuda_home() -> str | None:
@@ -92,6 +94,285 @@ def sage_quantize_k(
     ext = load_extension()
     k_in = _ensure_last_dim_contiguous(k)
     return ext.sage_quant_k_int8(k_in, bool(smooth_k))
+
+
+@dataclass
+class SageKVCache:
+    """Incremental pre-quantized INT8/FP16 KV cache for SM 7.5 SageAttention decode & prefill.
+
+    Stores:
+      - `k_int8`: `[B, H_kv, max_seq_pad64, D]` symmetric INT8 keys (centered by frozen `mean_k` when `smooth_k=True`)
+      - `scale_k`: `[B, H_kv, max_seq_pad64]` per-token FP32 key scales (no cross-token outlier crushing)
+      - `v_fp16`: `[B, H_kv, max_seq_pad64, D]` lossless 2^E micro-scaled FP16 values
+      - `scale_v` / `shift_v`: `[B, H_kv]` per-KV-head 2^E FP32 scale & int32 exponent shift (lazy in-place
+        power-of-two rescaling only if a later BF16 token exceeds the head's current FP16 range)
+      - `mean_k`: `[B, H_kv, D]` stationary per-KV-head channel mean initialized on the first prefill/token
+        chunk when `smooth_k=True`, preserving exact softmax invariance `Q·(K_s - mu) = Q·K_s - const` across
+        all cached and newly appended tokens without re-quantizing past keys.
+    """
+
+    batch_size: int
+    num_kv_heads: int
+    max_seq_len: int
+    head_dim: int
+    smooth_k: bool
+    k_int8: torch.Tensor
+    scale_k: torch.Tensor
+    v_fp16: torch.Tensor
+    scale_v: torch.Tensor
+    shift_v: torch.Tensor
+    mean_k: torch.Tensor
+    seq_len: int = 0
+    has_mean_k: bool = False
+
+    def __init__(
+        self,
+        batch_size: int,
+        num_kv_heads: int,
+        max_seq_len: int,
+        head_dim: int,
+        *,
+        device: torch.device | str = "cuda",
+        smooth_k: bool = True,
+    ) -> None:
+        if batch_size < 1 or num_kv_heads < 1 or max_seq_len < 1:
+            raise ValueError(
+                f"batch_size, num_kv_heads, and max_seq_len must be >= 1; got "
+                f"({batch_size}, {num_kv_heads}, {max_seq_len})"
+            )
+        if head_dim not in (64, 128):
+            raise ValueError(f"SageKVCache supports head_dim in {{64, 128}}, got {head_dim}")
+
+        self.batch_size = int(batch_size)
+        self.num_kv_heads = int(num_kv_heads)
+        self.max_seq_len = int(max_seq_len)
+        self.head_dim = int(head_dim)
+        self.smooth_k = bool(smooth_k)
+
+        max_seq_pad64 = ((self.max_seq_len + 63) // 64) * 64
+        dev = torch.device(device)
+        self.k_int8 = torch.zeros(
+            (self.batch_size, self.num_kv_heads, max_seq_pad64, self.head_dim),
+            device=dev,
+            dtype=torch.int8,
+        )
+        self.scale_k = torch.zeros(
+            (self.batch_size, self.num_kv_heads, max_seq_pad64),
+            device=dev,
+            dtype=torch.float32,
+        )
+        self.v_fp16 = torch.zeros(
+            (self.batch_size, self.num_kv_heads, max_seq_pad64, self.head_dim),
+            device=dev,
+            dtype=torch.float16,
+        )
+        self.scale_v = torch.zeros((self.batch_size, self.num_kv_heads), device=dev, dtype=torch.float32)
+        self.shift_v = torch.full(
+            (self.batch_size, self.num_kv_heads),
+            _UNINIT_SHIFT,
+            device=dev,
+            dtype=torch.int32,
+        )
+        self.mean_k = torch.zeros(
+            (self.batch_size, self.num_kv_heads, self.head_dim) if self.smooth_k else (0,),
+            device=dev,
+            dtype=torch.float32,
+        )
+        self.seq_len = 0
+        self.has_mean_k = False
+
+    @classmethod
+    def from_prefill(
+        cls,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        max_seq_len: int | None = None,
+        smooth_k: bool = True,
+    ) -> "SageKVCache":
+        """Allocate a `SageKVCache` and populate it from prefill `[B, H_kv, S_init, D]` tensors."""
+        if k.ndim != 4 or v.ndim != 4:
+            raise ValueError(f"Expected 4D [B, H_kv, S, D] k and v, got {tuple(k.shape)} and {tuple(v.shape)}")
+        b, h_kv, s_init, d = k.shape
+        cap = int(max_seq_len) if max_seq_len is not None else int(s_init)
+        if cap < s_init:
+            raise ValueError(f"max_seq_len ({cap}) must be >= initial sequence length ({s_init})")
+        cache = cls(b, h_kv, cap, d, device=k.device, smooth_k=smooth_k)
+        cache.append(k, v)
+        return cache
+
+    @property
+    def max_seq_pad64(self) -> int:
+        return int(self.k_int8.shape[2])
+
+    @property
+    def nbytes(self) -> int:
+        return sum(
+            int(t.untyped_storage().nbytes())
+            for t in (self.k_int8, self.scale_k, self.v_fp16, self.scale_v, self.shift_v, self.mean_k)
+            if t.numel() > 0
+        )
+
+    @property
+    def memory_mib(self) -> float:
+        return self.nbytes / (1024.0 * 1024.0)
+
+    def reset(self) -> None:
+        """Reset active sequence length and scaling metadata without reallocating GPU buffers."""
+        self.seq_len = 0
+        self.has_mean_k = False
+        self.scale_v.zero_()
+        self.shift_v.fill_(_UNINIT_SHIFT)
+
+    def truncate(self, new_seq_len: int) -> None:
+        """Rewind active `seq_len` (e.g. for rejected speculative tokens or prefix reuse)."""
+        new_len = int(new_seq_len)
+        if new_len < 0 or new_len > self.seq_len:
+            raise ValueError(f"new_seq_len ({new_len}) must be in [0, {self.seq_len}]")
+        if new_len == 0:
+            self.reset()
+        else:
+            self.seq_len = new_len
+
+    def set_mean_k(self, mean_k: torch.Tensor) -> None:
+        """Explicitly set the frozen per-KV-head channel mean `[B, H_kv, D]` prior to populating tokens."""
+        if not self.smooth_k:
+            raise ValueError("Cannot set_mean_k when smooth_k=False")
+        expected = (self.batch_size, self.num_kv_heads, self.head_dim)
+        if tuple(mean_k.shape) != expected:
+            raise ValueError(f"mean_k shape mismatch: expected {expected}, got {tuple(mean_k.shape)}")
+        if self.seq_len > 0:
+            raise RuntimeError("set_mean_k must be called on an empty cache (seq_len == 0) to preserve invariance")
+        self.mean_k.copy_(mean_k.to(device=self.mean_k.device, dtype=torch.float32))
+        self.has_mean_k = True
+
+    def update(
+        self,
+        k_new: torch.Tensor,
+        v_new: torch.Tensor,
+        pos: int | None = None,
+    ) -> int:
+        """Quantize and write `k_new, v_new` `[B, H_kv, S_new, D]` at `pos` (defaults to `self.seq_len`)."""
+        if k_new.ndim != 4 or v_new.ndim != 4:
+            raise ValueError(
+                f"Expected 4D [B, H_kv, S_new, D] k_new and v_new; got {tuple(k_new.shape)}, {tuple(v_new.shape)}"
+            )
+        s_new = int(k_new.shape[2])
+        write_pos = self.seq_len if pos is None else int(pos)
+        if write_pos < 0 or write_pos + s_new > self.max_seq_len:
+            raise ValueError(
+                f"Write slice [{write_pos}, {write_pos + s_new}) exceeds cache max_seq_len={self.max_seq_len}"
+            )
+        if write_pos > self.seq_len:
+            raise ValueError(
+                f"Contiguous SageKVCache cannot skip uninitialized positions: write_pos={write_pos} > seq_len={self.seq_len}"
+            )
+
+        k_in = _ensure_last_dim_contiguous(k_new)
+        v_in = _ensure_last_dim_contiguous(v_new)
+        compute_mean = self.smooth_k and (not self.has_mean_k)
+        ext = load_extension()
+        ext.sm75_sage_kv_cache_update(
+            k_in,
+            v_in,
+            self.k_int8,
+            self.scale_k,
+            self.v_fp16,
+            self.scale_v,
+            self.shift_v,
+            self.mean_k,
+            int(write_pos),
+            int(self.seq_len),
+            bool(self.smooth_k),
+            bool(compute_mean),
+        )
+        if compute_mean:
+            self.has_mean_k = True
+        self.seq_len = max(self.seq_len, write_pos + s_new)
+        return self.seq_len
+
+    def append(self, k_new: torch.Tensor, v_new: torch.Tensor) -> int:
+        """Append `k_new, v_new` `[B, H_kv, S_new, D]` to the end of the cache and return new `seq_len`."""
+        return self.update(k_new, v_new, pos=None)
+
+    def attention(
+        self,
+        q: torch.Tensor,
+        *,
+        k_new: torch.Tensor | None = None,
+        v_new: torch.Tensor | None = None,
+        pos: int | None = None,
+        is_causal: bool = False,
+        causal_q_offset: int | None = None,
+        sm_scale: float | None = None,
+        out_dtype: OutDtypeArg = None,
+        num_splits: int = 0,
+    ) -> torch.Tensor:
+        """Optionally update the cache with `(k_new, v_new)` and run Split-KV / cached SageAttention."""
+        return turing_sage_attention_kvcache(
+            q,
+            self,
+            k_new=k_new,
+            v_new=v_new,
+            pos=pos,
+            is_causal=is_causal,
+            causal_q_offset=causal_q_offset,
+            sm_scale=sm_scale,
+            out_dtype=out_dtype,
+            num_splits=num_splits,
+        )
+
+
+def turing_sage_attention_kvcache(
+    q: torch.Tensor,
+    kv_cache: SageKVCache,
+    *,
+    k_new: torch.Tensor | None = None,
+    v_new: torch.Tensor | None = None,
+    pos: int | None = None,
+    is_causal: bool = False,
+    causal_q_offset: int | None = None,
+    sm_scale: float | None = None,
+    out_dtype: OutDtypeArg = None,
+    num_splits: int = 0,
+) -> torch.Tensor:
+    """SM 7.5 SageAttention forward pass against an incremental `SageKVCache` (with Split-KV decode).
+
+    When `S_q <= 16` (or `S_q * (H_q // H_kv) <= 64`), dispatches to the GQA-grouped Split-KV decode
+    kernel (`sm75_sage_splitkv_decode_kernel` + `sm75_sage_splitkv_combine_kernel`), packing GQA query
+    heads into a single `M=16` Tensor Core tile so each KV head is read once from DRAM while saturating
+    all 72 Turing SMs across `S_kv`.
+    """
+    if (k_new is None) != (v_new is None):
+        raise ValueError("k_new and v_new must either both be provided or both be None")
+    if k_new is not None and v_new is not None:
+        kv_cache.update(k_new, v_new, pos=pos)
+
+    if q.ndim != 4:
+        raise ValueError(f"Expected 4D [B, H_q, S_q, D] tensor for q; got {tuple(q.shape)}")
+    if kv_cache.seq_len < 1:
+        raise ValueError("kv_cache is empty (seq_len == 0); append/update tokens before running attention")
+
+    s_q = int(q.shape[2])
+    s_kv = int(kv_cache.seq_len)
+    q_offset = (s_kv - s_q) if causal_q_offset is None else int(causal_q_offset)
+    scale = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(q.shape[-1]))
+    out_code = _resolve_out_dtype_code(out_dtype, q.dtype)
+    q_in = _ensure_last_dim_contiguous(q)
+    ext = load_extension()
+    return ext.sm75_sage_attn_kvcache_fwd(
+        q_in,
+        kv_cache.k_int8,
+        kv_cache.scale_k,
+        kv_cache.v_fp16,
+        kv_cache.scale_v,
+        s_kv,
+        bool(is_causal),
+        int(q_offset),
+        scale,
+        out_code,
+        int(num_splits),
+    )
 
 
 def turing_sage_attention(

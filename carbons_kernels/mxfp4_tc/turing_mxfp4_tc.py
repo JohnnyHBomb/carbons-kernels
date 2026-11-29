@@ -1,9 +1,11 @@
-"""Python wrapper, reference codecs, and nn.Linear module for SM 7.5 MXFP4 & NVFP4 Tensor Core GEMM."""
+"""Python wrapper, reference codecs, and Linear / Fused-Linear modules for SM 7.5 MXFP4 & NVFP4 Tensor Core GEMM."""
 
 from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -53,6 +55,24 @@ class PackedNVFP4(NamedTuple):
     w_fp4: torch.Tensor
     scale_e4m3: torch.Tensor
     global_scale: torch.Tensor
+
+
+@dataclass(frozen=True)
+class FusedPackedMXFP4:
+    """Prepacked multi-projection MXFP4 / NVFP4 weight bundle (e.g. [Q, K, V] or [Gate, Up] / SwiGLU)."""
+
+    w_fp4: torch.Tensor
+    scale_w: torch.Tensor
+    global_scale: torch.Tensor | None
+    bias: torch.Tensor | None
+    in_features: int
+    split_sizes: tuple[int, ...]
+    fmt: FormatKind = "mxfp4"
+    fuse_swiglu: bool = False
+
+    @property
+    def total_out_features(self) -> int:
+        return int(self.w_fp4.shape[0])
 
 
 def _default_cuda_home() -> str | None:
@@ -315,6 +335,7 @@ def turing_mxfp4_gemm(
     mode: Mode = "hmma",
     bias: torch.Tensor | None = None,
     out_dtype: OutDtypeArg = None,
+    fuse_swiglu: bool = False,
 ) -> torch.Tensor:
     """Compute A @ dequant(w_fp4, scale_e8m0).T on SM 7.5 Tensor Cores ('hmma' or 'imma')."""
     if isinstance(w_fp4, PackedMXFP4):
@@ -333,8 +354,9 @@ def turing_mxfp4_gemm(
     s_c = scale_e8m0 if scale_e8m0.is_contiguous() else scale_e8m0.contiguous()
     out_str = _normalize_out_dtype(out_dtype, a.dtype)
 
-    out_2d = load_extension().turing_mxfp4_gemm_cuda(a_2d, w_c, s_c, bias, mode, out_str)
-    return out_2d.reshape(*orig_shape[:-1], w_c.shape[0])
+    out_2d = load_extension().turing_mxfp4_gemm_cuda(a_2d, w_c, s_c, bias, mode, out_str, bool(fuse_swiglu))
+    out_cols = (w_c.shape[0] // 2) if fuse_swiglu else w_c.shape[0]
+    return out_2d.reshape(*orig_shape[:-1], out_cols)
 
 
 def turing_nvfp4_gemm(
@@ -346,6 +368,7 @@ def turing_nvfp4_gemm(
     mode: Mode = "hmma",
     bias: torch.Tensor | None = None,
     out_dtype: OutDtypeArg = None,
+    fuse_swiglu: bool = False,
 ) -> torch.Tensor:
     """Compute A @ dequant_nvfp4(w_fp4, scale_e4m3, global_scale).T on SM 7.5 Tensor Cores ('hmma' or 'imma')."""
     if isinstance(w_fp4, PackedNVFP4):
@@ -372,8 +395,163 @@ def turing_nvfp4_gemm(
         gs_t = None
         gs_val = float(global_scale)
 
-    out_2d = load_extension().turing_nvfp4_gemm_cuda(a_2d, w_c, s_c, gs_t, gs_val, bias, mode, out_str)
-    return out_2d.reshape(*orig_shape[:-1], w_c.shape[0])
+    out_2d = load_extension().turing_nvfp4_gemm_cuda(
+        a_2d, w_c, s_c, gs_t, gs_val, bias, mode, out_str, bool(fuse_swiglu)
+    )
+    out_cols = (w_c.shape[0] // 2) if fuse_swiglu else w_c.shape[0]
+    return out_2d.reshape(*orig_shape[:-1], out_cols)
+
+
+def prepack_mxfp4_fused_weights(
+    weights: Sequence[torch.Tensor | PackedMXFP4],
+    biases: Sequence[torch.Tensor | None] | None = None,
+    *,
+    fmt: FormatKind = "mxfp4",
+    in_features: int | None = None,
+    fuse_swiglu: bool = False,
+) -> FusedPackedMXFP4:
+    """Prepack multiple sibling projections sharing input `K` (e.g. `[w_q, w_k, w_v]` or `[w_gate, w_up]`).
+
+    When `fuse_swiglu=False`, concatenates `[W_0; W_1; ...]` along `dim=0` so a single GEMM launch produces
+    all projections as zero-copy slice views.
+    When `fuse_swiglu=True`, expects exactly 2 equal-height weights `[w_gate, w_up]` (`[N_mlp, K]`), interleaves
+    their output rows pairwise `[gate_0, up_0, gate_1, up_1, ...]`, and fuses `silu(gate) * up` directly inside
+    the Tensor Core epilogue in FP32 without writing intermediate `[M, 2 * N_mlp]` buffers to DRAM.
+    """
+    if len(weights) == 0:
+        raise ValueError("weights must be a non-empty sequence")
+    if fmt not in ("mxfp4", "nvfp4"):
+        raise ValueError(f"fmt must be 'mxfp4' or 'nvfp4', got {fmt!r}")
+    if biases is not None and len(biases) != len(weights):
+        raise ValueError(f"biases length ({len(biases)}) must match weights length ({len(weights)})")
+
+    all_packed_mx = all(isinstance(w, PackedMXFP4) for w in weights)
+    all_raw = all(isinstance(w, torch.Tensor) for w in weights)
+    if not (all_packed_mx or all_raw):
+        raise TypeError("weights must either all be 2D torch.Tensor objects or all be PackedMXFP4 tuples")
+    if all_packed_mx and fmt != "mxfp4":
+        raise ValueError("PackedMXFP4 inputs are only valid with fmt='mxfp4'")
+
+    if all_packed_mx:
+        p_list: list[PackedMXFP4] = [w for w in weights]  # type: ignore[misc]
+        k_packed = int(p_list[0].w_fp4.shape[1])
+        s_blocks = int(p_list[0].scale_e8m0.shape[1])
+        dev = p_list[0].w_fp4.device
+        for p in p_list:
+            if p.w_fp4.shape[1] != k_packed or p.scale_e8m0.shape[1] != s_blocks:
+                raise ValueError("All PackedMXFP4 weights in fused bundle must share the same K dimension")
+        split_sizes = tuple(int(p.w_fp4.shape[0]) for p in p_list)
+        k_dim = int(in_features) if in_features is not None else (k_packed * 2)
+        if fuse_swiglu:
+            if len(p_list) != 2 or split_sizes[0] != split_sizes[1]:
+                raise ValueError("fuse_swiglu=True requires exactly 2 equal-height [gate, up] projections")
+            n_mlp = split_sizes[0]
+            w_fp4 = torch.stack((p_list[0].w_fp4, p_list[1].w_fp4), dim=1).reshape(2 * n_mlp, k_packed).contiguous()
+            scale_w = (
+                torch.stack((p_list[0].scale_e8m0, p_list[1].scale_e8m0), dim=1)
+                .reshape(2 * n_mlp, s_blocks)
+                .contiguous()
+            )
+        else:
+            w_fp4 = torch.cat([p.w_fp4 for p in p_list], dim=0).contiguous()
+            scale_w = torch.cat([p.scale_e8m0 for p in p_list], dim=0).contiguous()
+        global_scale: torch.Tensor | None = None
+    else:
+        t_list: list[torch.Tensor] = [w for w in weights]  # type: ignore[misc]
+        for w in t_list:
+            if w.ndim != 2:
+                raise ValueError(f"Expected 2D [N_i, K] weight tensors, got {tuple(w.shape)}")
+        k_dim = int(t_list[0].shape[1])
+        dev = t_list[0].device
+        if in_features is not None and int(in_features) != k_dim:
+            raise ValueError(f"in_features={in_features} does not match weight shape[1]={k_dim}")
+        for w in t_list:
+            if int(w.shape[1]) != k_dim:
+                raise ValueError(f"All fused weights must share K={k_dim}, got {int(w.shape[1])}")
+        split_sizes = tuple(int(w.shape[0]) for w in t_list)
+
+        if fuse_swiglu:
+            if len(t_list) != 2 or split_sizes[0] != split_sizes[1]:
+                raise ValueError("fuse_swiglu=True requires exactly 2 equal-height [gate, up] projections")
+            n_mlp = split_sizes[0]
+            w_merged = torch.stack((t_list[0], t_list[1]), dim=1).reshape(2 * n_mlp, k_dim).contiguous()
+        else:
+            w_merged = torch.cat(t_list, dim=0).contiguous()
+
+        if fmt == "mxfp4":
+            w_fp4, scale_w = pack_mxfp4(w_merged)
+            global_scale = None
+        else:
+            w_fp4, scale_w, global_scale = pack_nvfp4(w_merged)
+
+    fused_bias: torch.Tensor | None = None
+    if biases is not None and any(b is not None for b in biases):
+        ref_b = next(b for b in biases if b is not None)
+        assert ref_b is not None
+        b_dtype = ref_b.dtype
+        b_parts: list[torch.Tensor] = []
+        for sz, b in zip(split_sizes, biases):
+            if b is None:
+                b_parts.append(torch.zeros((sz,), device=dev, dtype=b_dtype))
+            else:
+                if b.ndim != 1 or int(b.shape[0]) != sz:
+                    raise ValueError(f"Expected 1D bias of length {sz}, got {tuple(b.shape)}")
+                b_parts.append(b.detach().to(device=dev, dtype=b_dtype))
+        if fuse_swiglu:
+            fused_bias = torch.stack((b_parts[0], b_parts[1]), dim=1).reshape(2 * split_sizes[0]).contiguous()
+        else:
+            fused_bias = torch.cat(b_parts, dim=0).contiguous()
+
+    return FusedPackedMXFP4(
+        w_fp4=w_fp4,
+        scale_w=scale_w,
+        global_scale=global_scale,
+        bias=fused_bias,
+        in_features=k_dim,
+        split_sizes=split_sizes,
+        fmt=fmt,
+        fuse_swiglu=bool(fuse_swiglu),
+    )
+
+
+def turing_mxfp4_fused_linear(
+    x: torch.Tensor,
+    fused: FusedPackedMXFP4,
+    *,
+    mode: Mode = "imma",
+    out_dtype: OutDtypeArg = None,
+) -> tuple[torch.Tensor, ...] | torch.Tensor:
+    """Execute a fused multi-projection MXFP4 / NVFP4 linear op on SM 7.5 Tensor Cores.
+
+    Returns:
+      - `tuple[torch.Tensor, ...]` of zero-copy slice views when `fused.fuse_swiglu=False`
+      - Single SwiGLU-activated `torch.Tensor` `[..., N_mlp]` when `fused.fuse_swiglu=True`
+    """
+    if fused.fmt == "mxfp4":
+        y = turing_mxfp4_gemm(
+            x,
+            fused.w_fp4,
+            fused.scale_w,
+            mode=mode,
+            bias=fused.bias,
+            out_dtype=out_dtype,
+            fuse_swiglu=fused.fuse_swiglu,
+        )
+    else:
+        assert fused.global_scale is not None
+        y = turing_nvfp4_gemm(
+            x,
+            fused.w_fp4,
+            fused.scale_w,
+            fused.global_scale,
+            mode=mode,
+            bias=fused.bias,
+            out_dtype=out_dtype,
+            fuse_swiglu=fused.fuse_swiglu,
+        )
+    if fused.fuse_swiglu:
+        return y
+    return tuple(torch.split(y, fused.split_sizes, dim=-1))
 
 
 class TuringMXFP4Linear(nn.Module):
@@ -465,7 +643,12 @@ class TuringMXFP4Linear(nn.Module):
         fmt: FormatKind = "mxfp4",
         mode: Mode = "hmma",
     ) -> TuringMXFP4Linear:
-        return cls.from_weight(linear.weight.detach(), linear.bias.detach() if linear.bias is not None else None, fmt=fmt, mode=mode)
+        return cls.from_weight(
+            linear.weight.detach(),
+            linear.bias.detach() if linear.bias is not None else None,
+            fmt=fmt,
+            mode=mode,
+        )
 
     def forward(self, x: torch.Tensor, out_dtype: OutDtypeArg = None) -> torch.Tensor:
         if self.fmt == "mxfp4":
@@ -492,4 +675,142 @@ class TuringMXFP4Linear(nn.Module):
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, "
             f"bias={self.bias is not None}, fmt={self.fmt!r}, mode={self.mode!r}"
+        )
+
+
+class FusedMXFP4Linear(nn.Module):
+    """Fused multi-projection quantized Linear module (e.g. QKV, Gate+Up, or fused Gate+Up -> SwiGLU)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        split_sizes: Sequence[int],
+        *,
+        bias: bool = False,
+        fmt: FormatKind = "mxfp4",
+        mode: Mode = "imma",
+        fuse_swiglu: bool = False,
+        device: torch.device | str | None = None,
+        bias_dtype: torch.dtype = torch.float16,
+    ) -> None:
+        super().__init__()
+        if len(split_sizes) == 0 or any(int(s) < 1 for s in split_sizes):
+            raise ValueError(f"split_sizes must be non-empty positive ints, got {tuple(split_sizes)}")
+        if fmt not in ("mxfp4", "nvfp4"):
+            raise ValueError(f"fmt must be 'mxfp4' or 'nvfp4', got {fmt!r}")
+        if mode not in ("hmma", "imma"):
+            raise ValueError(f"mode must be 'hmma' or 'imma', got {mode!r}")
+        if fuse_swiglu and (len(split_sizes) != 2 or int(split_sizes[0]) != int(split_sizes[1])):
+            raise ValueError("fuse_swiglu=True requires split_sizes=(N_mlp, N_mlp)")
+
+        self.in_features = int(in_features)
+        self.split_sizes: tuple[int, ...] = tuple(int(s) for s in split_sizes)
+        self.total_out_features = sum(self.split_sizes)
+        self.fmt: FormatKind = fmt
+        self.mode: Mode = mode
+        self.fuse_swiglu = bool(fuse_swiglu)
+
+        k_packed = (self.in_features + 1) // 2
+        self.register_buffer(
+            "w_fp4",
+            torch.zeros((self.total_out_features, k_packed), dtype=torch.uint8, device=device),
+        )
+        if fmt == "mxfp4":
+            num_blocks = (self.in_features + 31) // 32
+            self.register_buffer(
+                "scale_w",
+                torch.full((self.total_out_features, num_blocks), 127, dtype=torch.uint8, device=device),
+            )
+            self.register_buffer("global_scale", None)
+        else:
+            num_blocks = (self.in_features + 15) // 16
+            self.register_buffer(
+                "scale_w",
+                torch.zeros((self.total_out_features, num_blocks), dtype=torch.float8_e4m3fn, device=device),
+            )
+            self.register_buffer("global_scale", torch.ones((), dtype=torch.float32, device=device))
+
+        if bias:
+            self.register_buffer("bias", torch.zeros((self.total_out_features,), dtype=bias_dtype, device=device))
+        else:
+            self.register_buffer("bias", None)
+
+    @classmethod
+    def from_weights(
+        cls,
+        weights: Sequence[torch.Tensor | PackedMXFP4],
+        biases: Sequence[torch.Tensor | None] | None = None,
+        *,
+        fmt: FormatKind = "mxfp4",
+        mode: Mode = "imma",
+        in_features: int | None = None,
+        fuse_swiglu: bool = False,
+    ) -> "FusedMXFP4Linear":
+        packed = prepack_mxfp4_fused_weights(
+            weights,
+            biases=biases,
+            fmt=fmt,
+            in_features=in_features,
+            fuse_swiglu=fuse_swiglu,
+        )
+        mod = cls(
+            in_features=packed.in_features,
+            split_sizes=packed.split_sizes,
+            bias=packed.bias is not None,
+            fmt=fmt,
+            mode=mode,
+            fuse_swiglu=fuse_swiglu,
+            device=packed.w_fp4.device,
+            bias_dtype=packed.bias.dtype if packed.bias is not None else torch.float16,
+        )
+        mod.w_fp4 = packed.w_fp4
+        mod.scale_w = packed.scale_w
+        mod.global_scale = packed.global_scale
+        mod.bias = packed.bias
+        return mod
+
+    @classmethod
+    def from_linears(
+        cls,
+        linears: Sequence[nn.Linear],
+        *,
+        fmt: FormatKind = "mxfp4",
+        mode: Mode = "imma",
+        fuse_swiglu: bool = False,
+    ) -> "FusedMXFP4Linear":
+        weights = [lin.weight.detach() for lin in linears]
+        biases = [lin.bias.detach() if lin.bias is not None else None for lin in linears]
+        return cls.from_weights(weights, biases=biases, fmt=fmt, mode=mode, fuse_swiglu=fuse_swiglu)
+
+    def forward(self, x: torch.Tensor, out_dtype: OutDtypeArg = None) -> tuple[torch.Tensor, ...] | torch.Tensor:
+        if self.fmt == "mxfp4":
+            y = turing_mxfp4_gemm(
+                x,
+                self.w_fp4,
+                self.scale_w,
+                mode=self.mode,
+                bias=self.bias,
+                out_dtype=out_dtype,
+                fuse_swiglu=self.fuse_swiglu,
+            )
+        else:
+            assert self.global_scale is not None
+            y = turing_nvfp4_gemm(
+                x,
+                self.w_fp4,
+                self.scale_w,
+                self.global_scale,
+                mode=self.mode,
+                bias=self.bias,
+                out_dtype=out_dtype,
+                fuse_swiglu=self.fuse_swiglu,
+            )
+        if self.fuse_swiglu:
+            return y
+        return tuple(torch.split(y, self.split_sizes, dim=-1))
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, split_sizes={self.split_sizes}, "
+            f"bias={self.bias is not None}, fmt={self.fmt!r}, mode={self.mode!r}, fuse_swiglu={self.fuse_swiglu}"
         )

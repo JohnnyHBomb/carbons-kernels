@@ -14,10 +14,12 @@ import torch.nn.functional as F
 
 from carbons_kernels.common.sass_audit import audit_so_file, find_cuobjdump
 from carbons_kernels.sage_sm75 import (
+    SageKVCache,
     load_extension,
     sage_quantize_k,
     sage_quantize_q,
     turing_sage_attention,
+    turing_sage_attention_kvcache,
 )
 
 
@@ -36,6 +38,7 @@ def _fp32_sdpa_ref(
     v: torch.Tensor,
     is_causal: bool = False,
     sm_scale: float | None = None,
+    causal_q_offset: int = 0,
 ) -> torch.Tensor:
     qf = q.float()
     kf = k.float()
@@ -51,7 +54,9 @@ def _fp32_sdpa_ref(
     sc = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(qf.shape[-1]))
     scores = torch.matmul(qf, kf.transpose(-2, -1)) * sc
     if is_causal:
-        mask = torch.ones((s_q, s_kv), device=q.device, dtype=torch.bool).tril(diagonal=0)
+        q_idx = torch.arange(s_q, device=q.device).unsqueeze(1) + causal_q_offset
+        k_idx = torch.arange(s_kv, device=q.device).unsqueeze(0)
+        mask = k_idx <= q_idx
         scores = scores.masked_fill(~mask, float("-inf"))
     probs = torch.softmax(scores, dim=-1)
     probs = torch.nan_to_num(probs, nan=0.0)
@@ -92,6 +97,27 @@ def _compute_sage_metrics(actual: torch.Tensor, ref: torch.Tensor) -> SageAccura
 class TestSageSM75SassAudit(unittest.TestCase):
     """Offline Stage A verification: compiles cleanly on CPU (CUDA_VISIBLE_DEVICES='') with 0 spills."""
 
+    def test_cpu_kvcache_metadata_and_validation(self) -> None:
+        cache = SageKVCache(2, 8, 2050, 128, device="cpu", smooth_k=True)
+        self.assertEqual(cache.max_seq_pad64, 2112)
+        self.assertEqual(cache.k_int8.shape, (2, 8, 2112, 128))
+        self.assertEqual(cache.scale_k.shape, (2, 8, 2112))
+        self.assertEqual(cache.v_fp16.shape, (2, 8, 2112, 128))
+        self.assertEqual(cache.seq_len, 0)
+        self.assertFalse(cache.has_mean_k)
+        self.assertGreater(cache.nbytes, 0)
+
+        custom_mk = torch.ones((2, 8, 128), dtype=torch.float32) * 3.0
+        cache.set_mean_k(custom_mk)
+        self.assertTrue(cache.has_mean_k)
+        self.assertTrue(torch.equal(cache.mean_k, custom_mk))
+        cache.reset()
+        self.assertEqual(cache.seq_len, 0)
+        self.assertFalse(cache.has_mean_k)
+
+        with self.assertRaises(ValueError):
+            SageKVCache(1, 8, 128, 96, device="cpu")
+
     def test_sm75_compile_and_sass_audit(self) -> None:
         ext = load_extension()
         so_path = Path(ext.__file__).resolve()
@@ -125,7 +151,7 @@ class TestSageSM75SassAudit(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for Stage B live silicon parity tests")
 class TestSageSM75NumericalParity(unittest.TestCase):
-    """Stage B GPU qualification: accuracy, K-smoothing gain, 1e5 outliers, GQA, causal & unaligned S."""
+    """Stage B GPU qualification: accuracy, K-smoothing gain, 1e5 outliers, GQA, Split-KV & SageKVCache."""
 
     def setUp(self) -> None:
         torch.manual_seed(20261128)
@@ -133,7 +159,6 @@ class TestSageSM75NumericalParity(unittest.TestCase):
 
     def test_unit_normal_mha_and_gqa_causal_noncausal_bf16_fp16(self) -> None:
         configs = [
-            # (B, H_q, H_kv, S_q, S_kv, D, is_causal, dtype)
             (1, 24, 24, 2048, 2048, 128, False, torch.bfloat16),
             (1, 24, 24, 2048, 2048, 128, False, torch.float16),
             (2, 16, 16, 512, 512, 64, False, torch.bfloat16),
@@ -174,7 +199,6 @@ class TestSageSM75NumericalParity(unittest.TestCase):
                         b, h_q, h_kv, s = 1, 24, 8, 1024
                         q = torch.randn(b, h_q, s, d, device=self.device, dtype=torch.float32)
                         k_ac = torch.randn(b, h_kv, s, d, device=self.device, dtype=torch.float32)
-                        # Realistic DiT / RoPE per-head channel bias (constant across tokens s)
                         k_bias = torch.randn(b, h_kv, 1, d, device=self.device, dtype=torch.float32) * 6.0
                         k_bias[..., :4] = 18.0
                         k_bias[..., 4:8] = -15.0
@@ -208,7 +232,6 @@ class TestSageSM75NumericalParity(unittest.TestCase):
             for causal in (False, True):
                 with self.subTest(D=d, causal=causal):
                     b, h_q, h_kv, s = 1, 32, 8, 512
-                    # Case A: 1e5 BF16 V outliers + 1e5 Q / 1e-5 K dynamic-range shift (normal O(1) logits, FP16 overflows)
                     q = (torch.randn(b, h_q, s, d, device=self.device, dtype=torch.float32) * 1.0e5).to(torch.bfloat16)
                     k = (torch.randn(b, h_kv, s, d, device=self.device, dtype=torch.float32) * 1.0e-5).to(torch.bfloat16)
                     v = torch.randn(b, h_kv, s, d, device=self.device, dtype=torch.bfloat16)
@@ -236,7 +259,6 @@ class TestSageSM75NumericalParity(unittest.TestCase):
                     self.assertGreater(m.cosine, 0.999)
                     self.assertLess(m.rel_frob, 0.025)
 
-                    # Case B: Simultaneous unscaled 1e5 Q + 5e4 K + 1e5 V spikes (1e9 logits -> 0 Inf/NaN)
                     q_s = torch.randn(b, h_q, s, d, device=self.device, dtype=torch.bfloat16)
                     k_s = torch.randn(b, h_kv, s, d, device=self.device, dtype=torch.bfloat16)
                     q_s[:, 0, 7, :8] = 1.0e5
@@ -253,7 +275,6 @@ class TestSageSM75NumericalParity(unittest.TestCase):
 
     def test_unaligned_sequence_lengths_transposed_views_and_out_dtypes(self) -> None:
         unaligned_cases = [
-            # (B, H_q, H_kv, S_q, S_kv, D, causal, dtype)
             (2, 32, 8, 513, 513, 64, True, torch.bfloat16),
             (1, 24, 24, 777, 777, 128, False, torch.bfloat16),
             (1, 32, 8, 777, 777, 128, True, torch.float16),
@@ -267,14 +288,12 @@ class TestSageSM75NumericalParity(unittest.TestCase):
                 q = torch.randn(b, h_q, s_q, d, device=self.device, dtype=dtype)
                 k = torch.randn(b, h_kv, s_kv, d, device=self.device, dtype=dtype)
                 v = torch.randn(b, h_kv, s_kv, d, device=self.device, dtype=dtype)
-                # Inject NaN-bit-pattern-adjacent values in K so padded tail safety is verified
                 ref = _fp32_sdpa_ref(q, k, v, is_causal=causal)
                 out = turing_sage_attention(q, k, v, is_causal=causal, smooth_k=True)
                 m = _compute_sage_metrics(out, ref)
                 self.assertEqual(m.non_finite, 0)
                 self.assertGreater(m.cosine, 0.999, f"Low cosine={m.cosine} on S=({s_q},{s_kv})")
 
-        # Non-contiguous [B, S, H, D].transpose(1, 2) views + explicit out_dtype overrides
         b, s, h_q, h_kv, d = 2, 643, 32, 8, 128
         q_bshd = torch.randn(b, s, h_q, d, device=self.device, dtype=torch.bfloat16)
         k_bshd = torch.randn(b, s, h_kv, d, device=self.device, dtype=torch.bfloat16)
@@ -317,6 +336,179 @@ class TestSageSM75NumericalParity(unittest.TestCase):
         ref_mean_k = k.float().mean(dim=2)
         mean_err = float((mean_k - ref_mean_k).abs().max().item())
         self.assertLess(mean_err, 1e-4)
+
+    def test_sage_kvcache_prefill_and_incremental_decode_parity_and_scratch(self) -> None:
+        print("\n=== SageKVCache + Split-KV Decode Parity & Scratch Check ===")
+        configs = [
+            # (M, H_q, H_kv, S_kv, D, dtype)
+            (1, 32, 8, 2048, 64, torch.bfloat16),
+            (1, 32, 8, 2048, 128, torch.bfloat16),
+            (8, 32, 8, 2048, 128, torch.bfloat16),
+            (32, 32, 8, 2048, 128, torch.bfloat16),
+            (1, 32, 8, 4096, 128, torch.bfloat16),
+            (8, 32, 8, 4096, 128, torch.float16),
+            (32, 32, 8, 4096, 64, torch.bfloat16),
+            (1, 32, 8, 8192, 64, torch.bfloat16),
+            (1, 32, 8, 8192, 128, torch.bfloat16),
+            (8, 32, 8, 8192, 128, torch.bfloat16),
+        ]
+        for m_batch, h_q, h_kv, s_kv, d, dtype in configs:
+            with self.subTest(M=m_batch, S_kv=s_kv, D=d, dtype=str(dtype)):
+                q = torch.randn(m_batch, h_q, 1, d, device=self.device, dtype=dtype)
+                k_all = torch.randn(m_batch, h_kv, s_kv, d, device=self.device, dtype=dtype)
+                v_all = torch.randn(m_batch, h_kv, s_kv, d, device=self.device, dtype=dtype)
+
+                # Prefill S_kv - 4, then append 4 sequential decode steps
+                s_init = s_kv - 4
+                cache = SageKVCache.from_prefill(
+                    k_all[:, :, :s_init, :],
+                    v_all[:, :, :s_init, :],
+                    max_seq_len=s_kv,
+                    smooth_k=True,
+                )
+                for step in range(s_init, s_kv):
+                    cache.append(k_all[:, :, step : step + 1, :], v_all[:, :, step : step + 1, :])
+                self.assertEqual(cache.seq_len, s_kv)
+
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                base_mem = torch.cuda.memory_allocated()
+                out = turing_sage_attention_kvcache(
+                    q,
+                    cache,
+                    k_new=k_all[:, :, s_kv - 1 : s_kv, :],
+                    v_new=v_all[:, :, s_kv - 1 : s_kv, :],
+                    pos=s_kv - 1,
+                    is_causal=True,
+                )
+                torch.cuda.synchronize()
+                scratch_mib = max(0.0, (torch.cuda.max_memory_allocated() - base_mem) / (1024.0 * 1024.0))
+
+                ref = _fp32_sdpa_ref(q, k_all, v_all, is_causal=False)
+                met = _compute_sage_metrics(out, ref)
+                print(
+                    f"  M={m_batch:2d} S_kv={s_kv:4d} D={d:3d} {'bf16' if dtype == torch.bfloat16 else 'fp16'}: "
+                    f"cos={met.cosine:.6f}  rel_frob={met.rel_frob:.5e}  scratch={scratch_mib:.2f} MiB"
+                )
+                self.assertEqual(met.non_finite, 0)
+                self.assertGreater(met.cosine, 0.999)
+                self.assertLess(met.rel_frob, 0.025)
+                if m_batch == 32:
+                    self.assertLessEqual(scratch_mib, 5.0, f"Decode scratch {scratch_mib} MiB exceeded 5 MiB")
+                del q, k_all, v_all, cache, out, ref
+                torch.cuda.empty_cache()
+
+    def test_split_kv_explicit_splits_and_chunked_causal_decode(self) -> None:
+        for d in (64, 128):
+            for s_kv in (19, 65, 519, 2051):
+                q = torch.randn(2, 32, 1, d, device=self.device, dtype=torch.bfloat16)
+                k = torch.randn(2, 8, s_kv, d, device=self.device, dtype=torch.bfloat16)
+                v = torch.randn(2, 8, s_kv, d, device=self.device, dtype=torch.bfloat16)
+                cache = SageKVCache.from_prefill(k, v, max_seq_len=s_kv, smooth_k=True)
+                ref = _fp32_sdpa_ref(q, k, v, is_causal=False)
+
+                out_s1 = turing_sage_attention_kvcache(q, cache, num_splits=1, out_dtype="fp32")
+                for n_sp in (2, 4, 8, 16, 32):
+                    out_sp = turing_sage_attention_kvcache(q, cache, num_splits=n_sp, out_dtype="fp32")
+                    m_vs_ref = _compute_sage_metrics(out_sp, ref)
+                    m_vs_s1 = _compute_sage_metrics(out_sp, out_s1)
+                    self.assertEqual(m_vs_ref.non_finite, 0)
+                    self.assertGreater(m_vs_ref.cosine, 0.999)
+                    self.assertLess(
+                        m_vs_s1.rel_frob, 1e-3, f"Split-KV={n_sp} diverged from Split-KV=1: {m_vs_s1.rel_frob}"
+                    )
+
+            # Multi-token speculative / chunked causal decode (S_q in {5, 16, 128})
+            for s_q in (5, 16, 128):
+                s_kv_c = 600
+                q_c = torch.randn(2, 32, s_q, d, device=self.device, dtype=torch.bfloat16)
+                k_c = torch.randn(2, 8, s_kv_c, d, device=self.device, dtype=torch.bfloat16)
+                v_c = torch.randn(2, 8, s_kv_c, d, device=self.device, dtype=torch.bfloat16)
+                cache_c = SageKVCache.from_prefill(
+                    k_c[:, :, : s_kv_c - s_q, :],
+                    v_c[:, :, : s_kv_c - s_q, :],
+                    max_seq_len=s_kv_c,
+                    smooth_k=True,
+                )
+                out_c = cache_c.attention(
+                    q_c,
+                    k_new=k_c[:, :, s_kv_c - s_q :, :],
+                    v_new=v_c[:, :, s_kv_c - s_q :, :],
+                    is_causal=True,
+                )
+                ref_c = _fp32_sdpa_ref(q_c, k_c, v_c, is_causal=True, causal_q_offset=s_kv_c - s_q)
+                mc = _compute_sage_metrics(out_c, ref_c)
+                self.assertEqual(mc.non_finite, 0)
+                self.assertGreater(mc.cosine, 0.999)
+
+    def test_sage_kvcache_smooth_k_frozen_mean_and_cold_start_invariance(self) -> None:
+        b, h_q, h_kv, s_prefill, s_total, d = 1, 32, 8, 512, 640, 128
+        q = torch.randn(b, h_q, 1, d, device=self.device, dtype=torch.bfloat16)
+        k_bias = torch.randn(b, h_kv, 1, d, device=self.device, dtype=torch.float32) * 6.0
+        k_bias[..., :4] = 18.0
+        k_bias[..., 4:8] = -15.0
+        k = (torch.randn(b, h_kv, s_total, d, device=self.device, dtype=torch.float32) + k_bias).to(torch.bfloat16)
+        v = torch.randn(b, h_kv, s_total, d, device=self.device, dtype=torch.bfloat16)
+        ref = _fp32_sdpa_reference_all = _fp32_sdpa_ref(q, k, v, is_causal=False)
+
+        c_un = SageKVCache.from_prefill(k[:, :, :s_prefill, :], v[:, :, :s_prefill, :], max_seq_len=s_total, smooth_k=False)
+        c_sm = SageKVCache.from_prefill(k[:, :, :s_prefill, :], v[:, :, :s_prefill, :], max_seq_len=s_total, smooth_k=True)
+        for t in range(s_prefill, s_total):
+            c_un.append(k[:, :, t : t + 1, :], v[:, :, t : t + 1, :])
+            c_sm.append(k[:, :, t : t + 1, :], v[:, :, t : t + 1, :])
+
+        m_un = _compute_sage_metrics(c_un.attention(q), ref)
+        m_sm = _compute_sage_metrics(c_sm.attention(q), ref)
+        self.assertEqual(m_sm.non_finite, 0)
+        self.assertGreater(m_sm.cosine, 0.9995)
+        self.assertLess(m_sm.rel_frob, m_un.rel_frob * 0.45)
+
+        # Cold token-by-token start from seq_len=0 (S_new=1 on step 0)
+        c_cold = SageKVCache(b, h_kv, 128, d, device=self.device, smooth_k=True)
+        for t in range(128):
+            c_cold.append(k[:, :, t : t + 1, :], v[:, :, t : t + 1, :])
+        ref_cold = _fp32_sdpa_ref(q, k[:, :, :128, :], v[:, :, :128, :], is_causal=False)
+        m_cold = _compute_sage_metrics(c_cold.attention(q), ref_cold)
+        self.assertEqual(m_cold.non_finite, 0)
+        self.assertGreater(m_cold.cosine, 0.999)
+
+    def test_sage_kvcache_8e4_outliers_lazy_pow2_v_rescale(self) -> None:
+        print("\n=== SageKVCache Mid-Decode +/-8e4 Outlier Spike (Lazy 2^E V Rescale) ===")
+        for m_batch in (1, 8, 32):
+            for d in (64, 128):
+                s_kv = 2048
+                q = torch.randn(m_batch, 32, 1, d, device=self.device, dtype=torch.bfloat16)
+                k = torch.randn(m_batch, 8, s_kv, d, device=self.device, dtype=torch.bfloat16)
+                v = torch.randn(m_batch, 8, s_kv, d, device=self.device, dtype=torch.bfloat16)
+
+                # Normal O(1) prefill in [0 .. 2046]
+                cache = SageKVCache.from_prefill(
+                    k[:, :, : s_kv - 1, :],
+                    v[:, :, : s_kv - 1, :],
+                    max_seq_len=s_kv,
+                    smooth_k=True,
+                )
+                shift_before = cache.shift_v.clone()
+
+                # Inject +/-8e4 outlier spike on step 2047 (> 65504 FP16 ceiling!)
+                q[:, 0, 0, :8] = 8.0e4
+                k[:, 2, s_kv - 1, :8] = -8.0e4
+                v[:, 0, s_kv - 1, :16] = 8.0e4
+                v[:, 3, s_kv - 1, :16] = -8.0e4
+
+                out = cache.attention(
+                    q,
+                    k_new=k[:, :, s_kv - 1 : s_kv, :],
+                    v_new=v[:, :, s_kv - 1 : s_kv, :],
+                    pos=s_kv - 1,
+                )
+                self.assertTrue(torch.all(cache.shift_v[:, 0] > shift_before[:, 0]).item())
+
+                ref = _fp32_sdpa_ref(q, k, v, is_causal=False)
+                met = _compute_sage_metrics(out, ref)
+                self.assertEqual(met.non_finite, 0)
+                self.assertGreater(met.cosine, 0.999)
+                self.assertLess(met.rel_frob, 0.025)
 
 
 if __name__ == "__main__":

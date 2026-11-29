@@ -1,7 +1,9 @@
-"""SM 7.5 (Turing) Blackwell MXFP4 & NVFP4 Tensor Core GEMM kernels (HMMA.1688.F32 & IMMA.8816.S32)."""
+"""SM 7.5 (Turing) Blackwell MXFP4 & NVFP4 Tensor Core GEMM & Fused Multi-Projection kernels."""
 
 from .turing_mxfp4_tc import (
     E2M1_VALUES,
+    FusedMXFP4Linear,
+    FusedPackedMXFP4,
     PackedMXFP4,
     PackedNVFP4,
     TuringMXFP4Linear,
@@ -10,12 +12,16 @@ from .turing_mxfp4_tc import (
     load_extension,
     pack_mxfp4,
     pack_nvfp4,
+    prepack_mxfp4_fused_weights,
+    turing_mxfp4_fused_linear,
     turing_mxfp4_gemm,
     turing_nvfp4_gemm,
 )
 
 __all__ = [
     "E2M1_VALUES",
+    "FusedMXFP4Linear",
+    "FusedPackedMXFP4",
     "PackedMXFP4",
     "PackedNVFP4",
     "TuringMXFP4Linear",
@@ -24,6 +30,8 @@ __all__ = [
     "load_extension",
     "pack_mxfp4",
     "pack_nvfp4",
+    "prepack_mxfp4_fused_weights",
+    "turing_mxfp4_fused_linear",
     "turing_mxfp4_gemm",
     "turing_nvfp4_gemm",
 ]

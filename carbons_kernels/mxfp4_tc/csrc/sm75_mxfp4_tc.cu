@@ -285,13 +285,30 @@ __device__ __forceinline__ float load_bias_val(const void* bias, int bias_type, 
 
 __device__ __forceinline__ void store_pair_rt(
     void* C, OutType out_t, int row, int col0, int M, int N, float v0, float v1,
-    const void* bias, int bias_type) {
+    const void* bias, int bias_type, bool fuse_swiglu = false) {
     if (row >= M) {
         return;
     }
     if (bias != nullptr) {
         if (col0 < N) v0 += load_bias_val(bias, bias_type, col0);
         if (col0 + 1 < N) v1 += load_bias_val(bias, bias_type, col0 + 1);
+    }
+    if (fuse_swiglu) {
+        if (col0 + 1 >= N) {
+            return;
+        }
+        const float silu_v0 = (v0 < -88.0f) ? 0.0f : (v0 / (1.0f + __expf(-v0)));
+        const float swiglu = silu_v0 * v1;
+        const int n_half = N >> 1;
+        const size_t idx = static_cast<size_t>(row) * n_half + (col0 >> 1);
+        if (out_t == OutType::FP32) {
+            static_cast<float*>(C)[idx] = swiglu;
+        } else if (out_t == OutType::FP16) {
+            static_cast<half*>(C)[idx] = __float2half_rn(swiglu);
+        } else {
+            static_cast<__nv_bfloat16*>(C)[idx] = __float2bfloat16_rn(swiglu);
+        }
+        return;
     }
     if (out_t == OutType::FP32) {
         float* ptr = static_cast<float*>(C) + static_cast<size_t>(row) * N;
@@ -610,7 +627,8 @@ __global__ __launch_bounds__(256) void splitk_reduce_epilogue_kernel(
     int bias_type,
     int split_k,
     int M,
-    int N) {
+    int N,
+    bool fuse_swiglu) {
     const size_t total_pairs = static_cast<size_t>(M) * ((N + 1) / 2);
     const size_t pair_idx = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
     if (pair_idx >= total_pairs) {
@@ -636,7 +654,7 @@ __global__ __launch_bounds__(256) void splitk_reduce_epilogue_kernel(
             if (col0 + 1 < N) sum1 += partial[s * stride_split + base + 1];
         }
     }
-    store_pair_rt(C, out_t, row, col0, M, N, sum0, sum1, bias, bias_type);
+    store_pair_rt(C, out_t, row, col0, M, N, sum0, sum1, bias, bias_type, fuse_swiglu);
 }
 
 // ---------------------------------------------------------------------------
@@ -656,7 +674,7 @@ __global__ __launch_bounds__(128) void sm75_mxfp4_hmma_decode_kernel(
     int bias_type,
     int M, int N, int K, int K_packed, int scale_stride,
     int tiles_per_split,
-    bool aligned_a, bool aligned_w) {
+    bool aligned_a, bool aligned_w, bool fuse_swiglu) {
 
     static_assert(BM == 16 || BM == 32);
     constexpr int BN = 64;
@@ -970,8 +988,8 @@ __global__ __launch_bounds__(128) void sm75_mxfp4_hmma_decode_kernel(
             #pragma unroll
             for (int ni = 0; ni < 2; ++ni) {
                 int out_c0 = cta_n + warp_n + ni * 8 + tid_in_grp * 2;
-                store_pair_rt(C, out_t, out_r0, out_c0, M, N, acc[mi][ni][0], acc[mi][ni][1], bias, bias_type);
-                store_pair_rt(C, out_t, out_r1, out_c0, M, N, acc[mi][ni][2], acc[mi][ni][3], bias, bias_type);
+                store_pair_rt(C, out_t, out_r0, out_c0, M, N, acc[mi][ni][0], acc[mi][ni][1], bias, bias_type, fuse_swiglu);
+                store_pair_rt(C, out_t, out_r1, out_c0, M, N, acc[mi][ni][2], acc[mi][ni][3], bias, bias_type, fuse_swiglu);
             }
         }
     }
@@ -994,7 +1012,7 @@ __global__ __launch_bounds__(THREADS, 1) void sm75_mxfp4_hmma_prefill_kernel(
     int bias_type,
     int M, int N, int K, int K_packed, int scale_stride,
     int grid_m, int grid_n,
-    bool aligned_a, bool aligned_w) {
+    bool aligned_a, bool aligned_w, bool fuse_swiglu) {
 
     constexpr int BK = 32;
     constexpr int WARPS_N = BN / WN;
@@ -1273,10 +1291,10 @@ __global__ __launch_bounds__(THREADS, 1) void sm75_mxfp4_hmma_prefill_kernel(
             int out_c0 = cta_n + warp_n + ni * 8 + tid_in_grp * 2;
             store_pair_rt(
                 C, out_t, out_r0, out_c0, M, N,
-                acc[mi][ni][0], acc[mi][ni][1], bias, bias_type);
+                acc[mi][ni][0], acc[mi][ni][1], bias, bias_type, fuse_swiglu);
             store_pair_rt(
                 C, out_t, out_r1, out_c0, M, N,
-                acc[mi][ni][2], acc[mi][ni][3], bias, bias_type);
+                acc[mi][ni][2], acc[mi][ni][3], bias, bias_type, fuse_swiglu);
         }
     }
 }
@@ -1298,7 +1316,7 @@ __global__ __launch_bounds__(128) void sm75_mxfp4_imma_decode_kernel(
     int bias_type,
     int M, int N, int K, int K_packed, int scale_stride,
     int tiles_per_split,
-    bool aligned_a, bool aligned_w) {
+    bool aligned_a, bool aligned_w, bool fuse_swiglu) {
 
     static_assert(BM == 16 || BM == 32);
     constexpr int BN = 64;
@@ -1574,8 +1592,8 @@ __global__ __launch_bounds__(128) void sm75_mxfp4_imma_decode_kernel(
             #pragma unroll
             for (int ni = 0; ni < 2; ++ni) {
                 int out_c0 = cta_n + warp_n + ni * 8 + tid_in_grp * 2;
-                store_pair_rt(C, out_t, out_r0, out_c0, M, N, acc[mi][ni][0], acc[mi][ni][1], bias, bias_type);
-                store_pair_rt(C, out_t, out_r1, out_c0, M, N, acc[mi][ni][2], acc[mi][ni][3], bias, bias_type);
+                store_pair_rt(C, out_t, out_r0, out_c0, M, N, acc[mi][ni][0], acc[mi][ni][1], bias, bias_type, fuse_swiglu);
+                store_pair_rt(C, out_t, out_r1, out_c0, M, N, acc[mi][ni][2], acc[mi][ni][3], bias, bias_type, fuse_swiglu);
             }
         }
     }
@@ -1649,7 +1667,7 @@ __global__ __launch_bounds__(THREADS, 1) void sm75_mxfp4_imma_prefill_kernel(
     int bias_type,
     int M, int N, int K, int M_pad, int K_pad, int K_packed, int scale_stride,
     int grid_m, int grid_n,
-    bool aligned_w) {
+    bool aligned_w, bool fuse_swiglu) {
 
     constexpr int BK = 64;   // 64 int8 elements = 32 b16s per row
     constexpr int WARPS_N = BN / WN;
@@ -1913,10 +1931,10 @@ __global__ __launch_bounds__(THREADS, 1) void sm75_mxfp4_imma_prefill_kernel(
             int out_c0 = cta_n + warp_n + ni * 8 + tid_in_grp * 2;
             store_pair_rt(
                 C, out_t, out_r0, out_c0, M, N,
-                acc[mi][ni][0], acc[mi][ni][1], bias, bias_type);
+                acc[mi][ni][0], acc[mi][ni][1], bias, bias_type, fuse_swiglu);
             store_pair_rt(
                 C, out_t, out_r1, out_c0, M, N,
-                acc[mi][ni][2], acc[mi][ni][3], bias, bias_type);
+                acc[mi][ni][2], acc[mi][ni][3], bias, bias_type, fuse_swiglu);
         }
     }
 }
@@ -2058,7 +2076,7 @@ void launch_hmma_path(
     const void* bias_ptr,
     int bias_type,
     int M, int N, int K, int K_packed, int scale_stride,
-    bool aligned_a, bool aligned_w,
+    bool aligned_a, bool aligned_w, bool fuse_swiglu,
     cudaStream_t stream) {
 
     constexpr int SCALE_BLOCKS = IS_NVFP4 ? 2 : 1;
@@ -2084,7 +2102,7 @@ void launch_hmma_path(
                 sm75_mxfp4_hmma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, false>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
-                        M, N, K, K_packed, scale_stride, num_k_tiles, aligned_a, aligned_w);
+                        M, N, K, K_packed, scale_stride, num_k_tiles, aligned_a, aligned_w, fuse_swiglu);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
                 int tiles_per_split = (num_k_tiles + split_k - 1) / split_k;
@@ -2095,11 +2113,11 @@ void launch_hmma_path(
                 sm75_mxfp4_hmma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, true>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, partial.data_ptr<float>(), OutType::FP32, nullptr, 0,
-                        M, N, K, K_packed, scale_stride, tiles_per_split, aligned_a, aligned_w);
+                        M, N, K, K_packed, scale_stride, tiles_per_split, aligned_a, aligned_w, false);
                 size_t total_pairs = static_cast<size_t>(M) * ((N + 1) / 2);
                 unsigned int red_blocks = static_cast<unsigned int>((total_pairs + 255) / 256);
                 splitk_reduce_epilogue_kernel<<<red_blocks, 256, 0, stream>>>(
-                    partial.data_ptr<float>(), c.data_ptr(), out_t, bias_ptr, bias_type, split_k, M, N);
+                    partial.data_ptr<float>(), c.data_ptr(), out_t, bias_ptr, bias_type, split_k, M, N, fuse_swiglu);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             }
         };
@@ -2123,7 +2141,7 @@ void launch_hmma_path(
         sm75_mxfp4_hmma_prefill_kernel<BM, BN, WM, WN, THREADS, IS_NVFP4, ACT_T>
             <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
-                M, N, K, K_packed, scale_stride, grid_m, grid_n, aligned_a, aligned_w);
+                M, N, K, K_packed, scale_stride, grid_m, grid_n, aligned_a, aligned_w, fuse_swiglu);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
         constexpr int BM = 64, BN = 128, WM = 32, WN = 32, THREADS = 256, BK = 32;
@@ -2137,7 +2155,7 @@ void launch_hmma_path(
         sm75_mxfp4_hmma_prefill_kernel<BM, BN, WM, WN, THREADS, IS_NVFP4, ACT_T>
             <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
-                M, N, K, K_packed, scale_stride, grid_m, grid_n, aligned_a, aligned_w);
+                M, N, K, K_packed, scale_stride, grid_m, grid_n, aligned_a, aligned_w, fuse_swiglu);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
@@ -2154,7 +2172,7 @@ void launch_imma_path(
     const void* bias_ptr,
     int bias_type,
     int M, int N, int K, int K_packed, int scale_stride,
-    bool aligned_a, bool aligned_w_prefill, bool aligned_w_decode,
+    bool aligned_a, bool aligned_w_prefill, bool aligned_w_decode, bool fuse_swiglu,
     cudaStream_t stream) {
 
     if (M <= 32) {
@@ -2179,7 +2197,7 @@ void launch_imma_path(
                 sm75_mxfp4_imma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, false>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
-                        M, N, K, K_packed, scale_stride, num_k_tiles, aligned_a, aligned_w_decode);
+                        M, N, K, K_packed, scale_stride, num_k_tiles, aligned_a, aligned_w_decode, fuse_swiglu);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             } else {
                 int tiles_per_split = (num_k_tiles + split_k - 1) / split_k;
@@ -2190,11 +2208,11 @@ void launch_imma_path(
                 sm75_mxfp4_imma_decode_kernel<BM_DEC, IS_NVFP4, ACT_T, true>
                     <<<grid, 128, smem_bytes, stream>>>(
                         a_ptr, w_ptr, sw_ptr, gs_ptr, gs_val, partial.data_ptr<float>(), OutType::FP32, nullptr, 0,
-                        M, N, K, K_packed, scale_stride, tiles_per_split, aligned_a, aligned_w_decode);
+                        M, N, K, K_packed, scale_stride, tiles_per_split, aligned_a, aligned_w_decode, false);
                 size_t total_pairs = static_cast<size_t>(M) * ((N + 1) / 2);
                 unsigned int red_blocks = static_cast<unsigned int>((total_pairs + 255) / 256);
                 splitk_reduce_epilogue_kernel<<<red_blocks, 256, 0, stream>>>(
-                    partial.data_ptr<float>(), c.data_ptr(), out_t, bias_ptr, bias_type, split_k, M, N);
+                    partial.data_ptr<float>(), c.data_ptr(), out_t, bias_ptr, bias_type, split_k, M, N, fuse_swiglu);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             }
         };
@@ -2237,7 +2255,7 @@ void launch_imma_path(
             <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_s8.data_ptr<uint8_t>(), scale_a.data_ptr<float>(),
                 w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
-                M, N, K, M_pad, K_pad, K_packed, scale_stride, grid_m, grid_n, aligned_w_prefill);
+                M, N, K, M_pad, K_pad, K_packed, scale_stride, grid_m, grid_n, aligned_w_prefill, fuse_swiglu);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
         constexpr int BN = 128, WM = 32, WN = 32, THREADS = 256;
@@ -2252,7 +2270,7 @@ void launch_imma_path(
             <<<static_cast<unsigned int>(grid_ctas), THREADS, smem_bytes, stream>>>(
                 a_s8.data_ptr<uint8_t>(), scale_a.data_ptr<float>(),
                 w_ptr, sw_ptr, gs_ptr, gs_val, c.data_ptr(), out_t, bias_ptr, bias_type,
-                M, N, K, M_pad, K_pad, K_packed, scale_stride, grid_m, grid_n, aligned_w_prefill);
+                M, N, K, M_pad, K_pad, K_packed, scale_stride, grid_m, grid_n, aligned_w_prefill, fuse_swiglu);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
@@ -2266,7 +2284,8 @@ torch::Tensor run_fp4_gemm_common(
     double global_scale_val,
     const c10::optional<torch::Tensor>& bias_opt,
     const std::string& mode,
-    const std::string& out_dtype) {
+    const std::string& out_dtype,
+    bool fuse_swiglu = false) {
 
     TORCH_CHECK(a.is_cuda() && w_fp4.is_cuda() && scale_w.is_cuda(),
                 "a, w_fp4, and scale_w must be CUDA tensors");
@@ -2293,6 +2312,8 @@ torch::Tensor run_fp4_gemm_common(
                 "scale_w shape mismatch against [N, ceil(K / block_size)]");
     TORCH_CHECK(M64 >= 1 && M64 <= MAX_DIM && N64 >= 1 && N64 <= MAX_DIM && K64 >= 1 && K64 <= MAX_DIM,
                 "M, N, K out of supported bounds");
+    TORCH_CHECK(!fuse_swiglu || ((N64 & 1) == 0 && N64 >= 2),
+                "fuse_swiglu requires even N >= 2 (interleaved [gate, up] rows)");
     TORCH_CHECK(mode == "hmma" || mode == "imma", "mode must be 'hmma' or 'imma'");
 
     ActType act_type;
@@ -2361,7 +2382,8 @@ torch::Tensor run_fp4_gemm_common(
                 "carbons_kernels.mxfp4_tc requires SM 7.5 (Turing) or newer");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
 
-    auto c = torch::empty({M64, N64}, a.options().dtype(out_st));
+    const int64_t out_n64 = fuse_swiglu ? (N64 / 2) : N64;
+    auto c = torch::empty({M64, out_n64}, a.options().dtype(out_st));
     const int M = static_cast<int>(M64);
     const int N = static_cast<int>(N64);
     const int K = static_cast<int>(K64);
@@ -2383,11 +2405,11 @@ torch::Tensor run_fp4_gemm_common(
         if (is_hmma) {
             launch_hmma_path<IS_NVFP4, AT>(
                 a_ptr, w_ptr, sw_ptr, gs_ptr, gs_f, c, out_type, bias_ptr, bias_type,
-                M, N, K, K_packed, scale_stride, aligned_a, aligned_w_decode, stream);
+                M, N, K, K_packed, scale_stride, aligned_a, aligned_w_decode, fuse_swiglu, stream);
         } else {
             launch_imma_path<IS_NVFP4, AT>(
                 a_ptr, w_ptr, sw_ptr, gs_ptr, gs_f, c, out_type, bias_ptr, bias_type,
-                M, N, K, K_packed, scale_stride, aligned_a, aligned_w_prefill, aligned_w_decode, stream);
+                M, N, K, K_packed, scale_stride, aligned_a, aligned_w_prefill, aligned_w_decode, fuse_swiglu, stream);
         }
     };
 
@@ -2510,8 +2532,9 @@ torch::Tensor turing_mxfp4_gemm_cuda(
     const torch::Tensor& scale_e8m0,
     const c10::optional<torch::Tensor>& bias,
     const std::string& mode,
-    const std::string& out_dtype) {
-    return run_fp4_gemm_common<false>(a, w_fp4, scale_e8m0, c10::nullopt, 1.0, bias, mode, out_dtype);
+    const std::string& out_dtype,
+    bool fuse_swiglu = false) {
+    return run_fp4_gemm_common<false>(a, w_fp4, scale_e8m0, c10::nullopt, 1.0, bias, mode, out_dtype, fuse_swiglu);
 }
 
 torch::Tensor turing_nvfp4_gemm_cuda(
@@ -2522,14 +2545,37 @@ torch::Tensor turing_nvfp4_gemm_cuda(
     double global_scale_val,
     const c10::optional<torch::Tensor>& bias,
     const std::string& mode,
-    const std::string& out_dtype) {
+    const std::string& out_dtype,
+    bool fuse_swiglu = false) {
     return run_fp4_gemm_common<true>(
-        a, w_fp4, scale_e4m3, global_scale_t, global_scale_val, bias, mode, out_dtype);
+        a, w_fp4, scale_e4m3, global_scale_t, global_scale_val, bias, mode, out_dtype, fuse_swiglu);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("pack_mxfp4_cuda", &pack_mxfp4_cuda, "Pack 2D weight tensor into OCP MXFP4 (E2M1 + per-32 E8M0)");
     m.def("pack_nvfp4_cuda", &pack_nvfp4_cuda, "Pack 2D weight tensor into NVFP4 (E2M1 + per-16 E4M3FN + global_scale)");
-    m.def("turing_mxfp4_gemm_cuda", &turing_mxfp4_gemm_cuda, "SM 7.5 MXFP4 Tensor Core GEMM (HMMA.1688.F32 & IMMA.8816.S32)");
-    m.def("turing_nvfp4_gemm_cuda", &turing_nvfp4_gemm_cuda, "SM 7.5 NVFP4 Tensor Core GEMM (HMMA.1688.F32 & IMMA.8816.S32)");
+    m.def(
+        "turing_mxfp4_gemm_cuda",
+        &turing_mxfp4_gemm_cuda,
+        py::arg("a"),
+        py::arg("w_fp4"),
+        py::arg("scale_e8m0"),
+        py::arg("bias"),
+        py::arg("mode"),
+        py::arg("out_dtype"),
+        py::arg("fuse_swiglu") = false,
+        "SM 7.5 MXFP4 Tensor Core GEMM (HMMA.1688.F32 & IMMA.8816.S32)");
+    m.def(
+        "turing_nvfp4_gemm_cuda",
+        &turing_nvfp4_gemm_cuda,
+        py::arg("a"),
+        py::arg("w_fp4"),
+        py::arg("scale_e4m3"),
+        py::arg("global_scale_t"),
+        py::arg("global_scale_val"),
+        py::arg("bias"),
+        py::arg("mode"),
+        py::arg("out_dtype"),
+        py::arg("fuse_swiglu") = false,
+        "SM 7.5 NVFP4 Tensor Core GEMM (HMMA.1688.F32 & IMMA.8816.S32)");
 }
