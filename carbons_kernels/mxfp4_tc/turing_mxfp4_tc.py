@@ -14,6 +14,9 @@ import torch.nn as nn
 from torch.utils.cpp_extension import load
 
 Mode = Literal["hmma", "imma"]
+MoeMode = Literal["auto", "gemv", "hmma", "imma"]
+GateUpLayout = Literal["interleaved", "split"]
+MoeActivation = Literal["swiglu", "softcapped_swiglu", "clamped_swiglu"]
 FormatKind = Literal["mxfp4", "nvfp4"]
 OutDtypeArg = Literal["fp16", "bf16", "fp32"] | torch.dtype | None
 
@@ -814,3 +817,192 @@ class FusedMXFP4Linear(nn.Module):
             f"in_features={self.in_features}, split_sizes={self.split_sizes}, "
             f"bias={self.bias is not None}, fmt={self.fmt!r}, mode={self.mode!r}, fuse_swiglu={self.fuse_swiglu}"
         )
+
+
+def _prepare_moe_routing_inputs(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> tuple[torch.Size, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x.ndim < 2:
+        raise ValueError(f"x must have at least 2 dimensions [..., K], got shape {tuple(x.shape)}")
+    orig_shape = x.shape
+    m_rows = x.numel() // orig_shape[-1]
+    k_cols = orig_shape[-1]
+
+    x_2d = x.reshape(m_rows, k_cols)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+
+    if topk_ids.ndim < 2:
+        raise ValueError(f"topk_ids must have shape [M, top_k] (or [..., top_k]), got {tuple(topk_ids.shape)}")
+    top_k = topk_ids.shape[-1]
+    if topk_ids.numel() != m_rows * top_k:
+        raise ValueError(
+            f"topk_ids shape {tuple(topk_ids.shape)} does not match M={m_rows} from x shape {tuple(orig_shape)}"
+        )
+    if topk_weights.shape != topk_ids.shape:
+        raise ValueError(
+            f"topk_weights shape {tuple(topk_weights.shape)} must match topk_ids shape {tuple(topk_ids.shape)}"
+        )
+
+    ids_2d = topk_ids.reshape(m_rows, top_k)
+    if not ids_2d.is_contiguous():
+        ids_2d = ids_2d.contiguous()
+    wts_2d = topk_weights.reshape(m_rows, top_k)
+    if not wts_2d.is_contiguous():
+        wts_2d = wts_2d.contiguous()
+    return orig_shape, x_2d, ids_2d, wts_2d
+
+
+def turing_nvfp4_moe(
+    x: torch.Tensor,
+    w13_fp4: torch.Tensor,
+    w13_scale_e4m3: torch.Tensor,
+    w13_global_scale: float | torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_scale_e4m3: torch.Tensor,
+    w2_global_scale: float | torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    gate_up_layout: GateUpLayout = "interleaved",
+    activation: MoeActivation = "swiglu",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    mode: MoeMode | str = "auto",
+    out_dtype: OutDtypeArg = None,
+) -> torch.Tensor:
+    """Zero-CPU-sync fused Top-K Grouped NVFP4 MoE on SM 7.5 (Turing).
+
+    Executes `sum_{slot} topk_weights[:, slot] * (act(x @ W_gate[e].T, x @ W_up[e].T) @ W_2[e].T)`
+    without `.tolist()`, `one_hot`, `nonzero`, or `torch.where` host synchronizations.
+    Any expert index `e < 0` or `e >= E` in `topk_ids` is treated as a skipped/padded slot
+    contributing `0.0` to the FP32 accumulator.
+
+    Gate/Up Weight Layouts (`w13_fp4` shape `[E, 2 * N_inter, ceil(K / 2)]`):
+      - `"interleaved"` (default): even rows `[0, 2, 4, ...]` are `gate`, odd rows `[1, 3, 5, ...]` are `up`.
+      - `"split"`: rows `[0 : N_inter]` are `gate`, rows `[N_inter : 2 * N_inter]` are `up`.
+
+    Supported Fused FP32 Activations (`activation`):
+      - `"swiglu"`: `silu(gate) * up = (gate / (1 + exp(-gate))) * up` in FP32.
+      - `"softcapped_swiglu"` (Inkling-2-Mini `Inkling2LoopSoftcappedSwiGLU`):
+        if `gate_softcap > 0`: `gate = gate_softcap * tanh(gate / gate_softcap)`;
+        if `up_softcap > 0`: `up = up_softcap * tanh(up / up_softcap)`;
+        then `silu(gate) * up` in FP32.
+      - `"clamped_swiglu"` (OCP MXFP4 MoE):
+        `gate_c = min(gate, swiglu_limit)`,
+        `up_c = clamp(up, -swiglu_limit, swiglu_limit)`,
+        `gate_c * sigmoid(swiglu_alpha * gate_c) * (up_c + 1.0)` in FP32.
+    """
+    orig_shape, x_2d, ids_2d, wts_2d = _prepare_moe_routing_inputs(x, topk_ids, topk_weights)
+    w13_c = w13_fp4 if w13_fp4.is_contiguous() else w13_fp4.contiguous()
+    s13_c = w13_scale_e4m3 if w13_scale_e4m3.is_contiguous() else w13_scale_e4m3.contiguous()
+    w2_c = w2_fp4 if w2_fp4.is_contiguous() else w2_fp4.contiguous()
+    s2_c = w2_scale_e4m3 if w2_scale_e4m3.is_contiguous() else w2_scale_e4m3.contiguous()
+    out_str = _normalize_out_dtype(out_dtype, x.dtype)
+
+    if isinstance(w13_global_scale, torch.Tensor):
+        gs13_t: torch.Tensor | None = w13_global_scale
+        gs13_val = 1.0
+    else:
+        gs13_t = None
+        gs13_val = float(w13_global_scale)
+
+    if isinstance(w2_global_scale, torch.Tensor):
+        gs2_t: torch.Tensor | None = w2_global_scale
+        gs2_val = 1.0
+    else:
+        gs2_t = None
+        gs2_val = float(w2_global_scale)
+
+    out_2d = load_extension().turing_nvfp4_moe_cuda(
+        x_2d,
+        w13_c,
+        s13_c,
+        gs13_t,
+        gs13_val,
+        w2_c,
+        s2_c,
+        gs2_t,
+        gs2_val,
+        ids_2d,
+        wts_2d,
+        gate_up_layout,
+        activation,
+        float(gate_softcap),
+        float(up_softcap),
+        float(swiglu_alpha),
+        float(swiglu_limit),
+        str(mode),
+        out_str,
+    )
+    return out_2d.reshape(*orig_shape)
+
+
+def turing_mxfp4_moe(
+    x: torch.Tensor,
+    w13_fp4: torch.Tensor,
+    w13_scale_e8m0: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_scale_e8m0: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    gate_up_layout: GateUpLayout = "interleaved",
+    activation: MoeActivation = "swiglu",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+    mode: MoeMode | str = "auto",
+    out_dtype: OutDtypeArg = None,
+) -> torch.Tensor:
+    """Zero-CPU-sync fused Top-K Grouped OCP MXFP4 MoE on SM 7.5 (Turing).
+
+    Executes `sum_{slot} topk_weights[:, slot] * (act(x @ W_gate[e].T, x @ W_up[e].T) @ W_2[e].T)`
+    with packed `E2M1` nibbles + per-32 `E8M0` block scales (`uint8`), zero host synchronizations,
+    and FP32 accumulation across `top_k`. Any expert index `e < 0` or `e >= E` is skipped (`0.0`).
+
+    Gate/Up Weight Layouts (`w13_fp4` shape `[E, 2 * N_inter, ceil(K / 2)]`):
+      - `"interleaved"` (default): even rows `[0, 2, 4, ...]` are `gate`, odd rows `[1, 3, 5, ...]` are `up`.
+      - `"split"`: rows `[0 : N_inter]` are `gate`, rows `[N_inter : 2 * N_inter]` are `up`.
+
+    Supported Fused FP32 Activations (`activation`):
+      - `"swiglu"`: `silu(gate) * up = (gate / (1 + exp(-gate))) * up` in FP32.
+      - `"softcapped_swiglu"`:
+        if `gate_softcap > 0`: `gate = gate_softcap * tanh(gate / gate_softcap)`;
+        if `up_softcap > 0`: `up = up_softcap * tanh(up / up_softcap)`;
+        then `silu(gate) * up` in FP32.
+      - `"clamped_swiglu"` (OCP MXFP4 MoE):
+        `gate_c = min(gate, swiglu_limit)`,
+        `up_c = clamp(up, -swiglu_limit, swiglu_limit)`,
+        `gate_c * sigmoid(swiglu_alpha * gate_c) * (up_c + 1.0)` in FP32.
+    """
+    orig_shape, x_2d, ids_2d, wts_2d = _prepare_moe_routing_inputs(x, topk_ids, topk_weights)
+    w13_c = w13_fp4 if w13_fp4.is_contiguous() else w13_fp4.contiguous()
+    s13_c = w13_scale_e8m0 if w13_scale_e8m0.is_contiguous() else w13_scale_e8m0.contiguous()
+    w2_c = w2_fp4 if w2_fp4.is_contiguous() else w2_fp4.contiguous()
+    s2_c = w2_scale_e8m0 if w2_scale_e8m0.is_contiguous() else w2_scale_e8m0.contiguous()
+    out_str = _normalize_out_dtype(out_dtype, x.dtype)
+
+    out_2d = load_extension().turing_mxfp4_moe_cuda(
+        x_2d,
+        w13_c,
+        s13_c,
+        w2_c,
+        s2_c,
+        ids_2d,
+        wts_2d,
+        gate_up_layout,
+        activation,
+        float(gate_softcap),
+        float(up_softcap),
+        float(swiglu_alpha),
+        float(swiglu_limit),
+        str(mode),
+        out_str,
+    )
+    return out_2d.reshape(*orig_shape)

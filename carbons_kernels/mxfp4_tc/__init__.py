@@ -1,4 +1,4 @@
-"""SM 7.5 (Turing) Blackwell MXFP4 & NVFP4 Tensor Core GEMM & Fused Multi-Projection kernels."""
+"""SM 7.5 (Turing) Blackwell MXFP4 & NVFP4 Tensor Core GEMM, Fused Multi-Projection & Grouped MoE kernels."""
 
 from .turing_mxfp4_tc import (
     E2M1_VALUES,
@@ -15,7 +15,9 @@ from .turing_mxfp4_tc import (
     prepack_mxfp4_fused_weights,
     turing_mxfp4_fused_linear,
     turing_mxfp4_gemm,
+    turing_mxfp4_moe,
     turing_nvfp4_gemm,
+    turing_nvfp4_moe,
 )
 
 __all__ = [
@@ -33,5 +35,7 @@ __all__ = [
     "prepack_mxfp4_fused_weights",
     "turing_mxfp4_fused_linear",
     "turing_mxfp4_gemm",
+    "turing_mxfp4_moe",
     "turing_nvfp4_gemm",
+    "turing_nvfp4_moe",
 ]

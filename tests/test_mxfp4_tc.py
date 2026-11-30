@@ -23,8 +23,114 @@ from carbons_kernels.mxfp4_tc import (
     prepack_mxfp4_fused_weights,
     turing_mxfp4_fused_linear,
     turing_mxfp4_gemm,
+    turing_mxfp4_moe,
     turing_nvfp4_gemm,
+    turing_nvfp4_moe,
 )
+
+
+def _moe_activation_ref(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    activation: str,
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    g = gate.float()
+    u = up.float()
+    if activation == "swiglu":
+        return F.silu(g) * u
+    if activation == "softcapped_swiglu":
+        if gate_softcap > 0.0:
+            g = gate_softcap * torch.tanh(g / gate_softcap)
+        if up_softcap > 0.0:
+            u = up_softcap * torch.tanh(u / up_softcap)
+        return F.silu(g) * u
+    if activation == "clamped_swiglu":
+        g_c = torch.clamp(g, max=swiglu_limit)
+        u_c = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)
+        return g_c * torch.sigmoid(swiglu_alpha * g_c) * (u_c + 1.0)
+    raise ValueError(f"Unknown activation {activation!r}")
+
+
+def _fp32_moe_ref(
+    x: torch.Tensor,
+    w13_fp4: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w13_gs: float | torch.Tensor | None,
+    w2_fp4: torch.Tensor,
+    w2_scale: torch.Tensor,
+    w2_gs: float | torch.Tensor | None,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    fmt: str,
+    gate_up_layout: str = "interleaved",
+    activation: str = "swiglu",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    """Exact streaming FP32 reference MoE (dequantizes only hit experts one at a time)."""
+    orig_shape = x.shape
+    k_dim = orig_shape[-1]
+    x_f = x.reshape(-1, k_dim).float()
+    m_rows = x_f.shape[0]
+    num_experts = w13_fp4.shape[0]
+    n_inter = w13_fp4.shape[1] // 2
+    ids = topk_ids.reshape(m_rows, -1)
+    wts = topk_weights.reshape(m_rows, -1).float()
+    acc = torch.zeros((m_rows, k_dim), device=x.device, dtype=torch.float32)
+
+    valid_mask = (ids >= 0) & (ids < num_experts)
+    if not valid_mask.any():
+        return acc.reshape(*orig_shape)
+
+    active_experts = torch.unique(ids[valid_mask]).tolist()
+    for e in active_experts:
+        tok_idx, slot_idx = torch.where(ids == e)
+        xe = x_f[tok_idx]
+        if fmt == "nvfp4":
+            gs13_e = (
+                w13_gs[e] if isinstance(w13_gs, torch.Tensor) and w13_gs.numel() == num_experts else (w13_gs or 1.0)
+            )
+            gs2_e = w2_gs[e] if isinstance(w2_gs, torch.Tensor) and w2_gs.numel() == num_experts else (w2_gs or 1.0)
+            w13_deq = dequant_nvfp4_ref(w13_fp4[e], w13_scale[e], gs13_e, k_dim=k_dim, out_dtype=torch.float32)
+            w2_deq = dequant_nvfp4_ref(w2_fp4[e], w2_scale[e], gs2_e, k_dim=n_inter, out_dtype=torch.float32)
+        else:
+            w13_deq = dequant_mxfp4_ref(w13_fp4[e], w13_scale[e], k_dim=k_dim, out_dtype=torch.float32)
+            w2_deq = dequant_mxfp4_ref(w2_fp4[e], w2_scale[e], k_dim=n_inter, out_dtype=torch.float32)
+
+        w13_out = xe @ w13_deq.t()
+        if gate_up_layout == "interleaved":
+            gate, up = w13_out[:, 0::2], w13_out[:, 1::2]
+        else:
+            gate, up = w13_out[:, :n_inter], w13_out[:, n_inter:]
+        h = _moe_activation_ref(
+            gate,
+            up,
+            activation=activation,
+            gate_softcap=gate_softcap,
+            up_softcap=up_softcap,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_limit=swiglu_limit,
+        )
+        y = (h @ w2_deq.t()) * wts[tok_idx, slot_idx].unsqueeze(-1)
+        acc.index_add_(0, tok_idx, y)
+
+    return acc.reshape(*orig_shape)
+
+
+def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.reshape(-1).double()
+    bf = b.reshape(-1).double()
+    denom = float(torch.linalg.vector_norm(af).item() * torch.linalg.vector_norm(bf).item())
+    if denom == 0.0:
+        return 1.0 if float(torch.linalg.vector_norm(af - bf).item()) == 0.0 else 0.0
+    return float(torch.dot(af, bf).item() / denom)
 
 
 class TestMXFP4CpuAndSass(unittest.TestCase):
@@ -118,8 +224,18 @@ class TestMXFP4CpuAndSass(unittest.TestCase):
 
         for stack_str in re.findall(r"STACK:(\d+)", audit.resource_usage):
             self.assertEqual(int(stack_str), 0, f"Non-zero stack frame in resource usage:\n{audit.resource_usage}")
+        for local_str in re.findall(r"LOCAL:(\d+)", audit.resource_usage):
+            self.assertEqual(int(local_str), 0, f"Non-zero local memory in resource usage:\n{audit.resource_usage}")
         for smem_str in re.findall(r"SHARED:(\d+)", audit.resource_usage):
             self.assertLess(int(smem_str), 65536)
+
+        # Verify Pass #4A Grouped MoE Tensor Core & Decode GEMV kernels are present with expected instructions
+        self.assertIn("sm75_moe_fp4_w13_act_decode_kernel", sass_raw)
+        self.assertIn("sm75_moe_hmma_small_kernel", sass_raw)
+        self.assertIn("sm75_moe_hmma_large_kernel", sass_raw)
+        self.assertIn("sm75_moe_imma_small_kernel", sass_raw)
+        self.assertIn("sm75_moe_imma_large_kernel", sass_raw)
+        self.assertGreater(audit.ldg_128, 0, "Expected LDG.E.128 instructions in SASS")
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA GPU required for Stage B live silicon parity tests")
@@ -445,6 +561,347 @@ class TestMXFP4GpuParity(unittest.TestCase):
         assert isinstance(out_w, torch.Tensor)
         self.assertEqual(out_w.shape, (1, 40320))
         self.assertEqual(int((~torch.isfinite(out_w.float())).sum().item()), 0)
+
+    def test_moe_layouts_activations_skipped_slots_and_outliers(self) -> None:
+        torch.manual_seed(20261130)
+        e_cnt, top_k, k_dim, n_inter = 16, 4, 128, 96
+        w_gate = torch.randn(e_cnt, n_inter, k_dim, device="cuda", dtype=torch.bfloat16) * (1.0 / 16.0)
+        w_up = torch.randn(e_cnt, n_inter, k_dim, device="cuda", dtype=torch.bfloat16) * (1.0 / 16.0)
+        w2_raw = torch.randn(e_cnt, k_dim, n_inter, device="cuda", dtype=torch.bfloat16) * (1.0 / 16.0)
+
+        w13_inter = torch.stack((w_gate, w_up), dim=2).reshape(e_cnt, 2 * n_inter, k_dim).contiguous()
+        w13_split = torch.cat((w_gate, w_up), dim=1).contiguous()
+
+        def pack_3d_nv(w3: torch.Tensor):
+            fp4s, scs, gss = [], [], []
+            for e in range(w3.shape[0]):
+                p = pack_nvfp4(w3[e])
+                fp4s.append(p.w_fp4)
+                scs.append(p.scale_e4m3)
+                gss.append(p.global_scale)
+            return torch.stack(fp4s), torch.stack(scs), torch.stack(gss)
+
+        def pack_3d_mx(w3: torch.Tensor):
+            fp4s, scs = [], []
+            for e in range(w3.shape[0]):
+                p = pack_mxfp4(w3[e])
+                fp4s.append(p.w_fp4)
+                scs.append(p.scale_e8m0)
+            return torch.stack(fp4s), torch.stack(scs)
+
+        nv_w13_inter, nv_s13_inter, nv_gs13 = pack_3d_nv(w13_inter)
+        nv_w13_split, nv_s13_split, _ = pack_3d_nv(w13_split)
+        # Note: pack_nvfp4 computes per-expert global_scale, which is identical between row permutations!
+        nv_w2, nv_s2, nv_gs2 = pack_3d_nv(w2_raw)
+
+        mx_w13_inter, mx_s13_inter = pack_3d_mx(w13_inter)
+        mx_w13_split, mx_s13_split = pack_3d_mx(w13_split)
+        mx_w2, mx_s2 = pack_3d_mx(w2_raw)
+
+        act_cases = [
+            ("swiglu", 0.0, 0.0, 1.702, 7.0),
+            ("softcapped_swiglu", 4.0, 25.0, 1.702, 7.0),
+            ("clamped_swiglu", 0.0, 0.0, 1.702, 7.0),
+        ]
+
+        for m_rows in (1, 2, 4, 8, 16, 33, 128, 512):
+            x = torch.randn(m_rows, k_dim, device="cuda", dtype=torch.bfloat16)
+            if m_rows in (4, 33, 128):
+                # Inject +-8e4 BF16 adversarial outliers
+                x[:, :8] = 8.0e4
+                x[:, 16:24] = -8.0e4
+
+            topk_ids = torch.randint(0, e_cnt, (m_rows, top_k), device="cuda", dtype=torch.int64)
+            # Inject skipped slots (-1 and E)
+            topk_ids[0, -1] = -1
+            if m_rows > 1:
+                topk_ids[1, 0] = e_cnt
+            if m_rows == 33:
+                topk_ids[17, :] = -1  # Entire token skipped -> exact 0.0 row
+
+            topk_weights = torch.softmax(torch.randn(m_rows, top_k, device="cuda", dtype=torch.float32), dim=-1)
+
+            for layout in ("interleaved", "split"):
+                nv_w13 = nv_w13_inter if layout == "interleaved" else nv_w13_split
+                nv_s13 = nv_s13_inter if layout == "interleaved" else nv_s13_split
+                mx_w13 = mx_w13_inter if layout == "interleaved" else mx_w13_split
+                mx_s13 = mx_s13_inter if layout == "interleaved" else mx_s13_split
+
+                for act_name, g_sc, u_sc, alpha, limit in act_cases:
+                    ref_nv = _fp32_moe_ref(
+                        x,
+                        nv_w13,
+                        nv_s13,
+                        nv_gs13,
+                        nv_w2,
+                        nv_s2,
+                        nv_gs2,
+                        topk_ids,
+                        topk_weights,
+                        fmt="nvfp4",
+                        gate_up_layout=layout,
+                        activation=act_name,
+                        gate_softcap=g_sc,
+                        up_softcap=u_sc,
+                        swiglu_alpha=alpha,
+                        swiglu_limit=limit,
+                    )
+                    ref_mx = _fp32_moe_ref(
+                        x,
+                        mx_w13,
+                        mx_s13,
+                        None,
+                        mx_w2,
+                        mx_s2,
+                        None,
+                        topk_ids,
+                        topk_weights,
+                        fmt="mxfp4",
+                        gate_up_layout=layout,
+                        activation=act_name,
+                        gate_softcap=g_sc,
+                        up_softcap=u_sc,
+                        swiglu_alpha=alpha,
+                        swiglu_limit=limit,
+                    )
+
+                    modes_to_test = ("auto", "gemv", "hmma", "imma") if m_rows <= 33 else ("auto", "hmma", "imma")
+                    for mode in modes_to_test:
+                        min_cos = 0.998 if mode == "imma" else 0.9999
+                        ids_arg = topk_ids.to(torch.int32) if mode == "hmma" else topk_ids
+                        wts_arg = topk_weights.to(torch.bfloat16) if mode == "gemv" and m_rows == 2 else topk_weights
+                        ref_nv_cur = (
+                            ref_nv
+                            if wts_arg.dtype == torch.float32
+                            else _fp32_moe_ref(
+                                x,
+                                nv_w13,
+                                nv_s13,
+                                nv_gs13,
+                                nv_w2,
+                                nv_s2,
+                                nv_gs2,
+                                ids_arg,
+                                wts_arg,
+                                fmt="nvfp4",
+                                gate_up_layout=layout,
+                                activation=act_name,
+                                gate_softcap=g_sc,
+                                up_softcap=u_sc,
+                                swiglu_alpha=alpha,
+                                swiglu_limit=limit,
+                            )
+                        )
+                        y_nv = turing_nvfp4_moe(
+                            x,
+                            nv_w13,
+                            nv_s13,
+                            nv_gs13,
+                            nv_w2,
+                            nv_s2,
+                            nv_gs2,
+                            ids_arg,
+                            wts_arg,
+                            gate_up_layout=layout,
+                            activation=act_name,
+                            gate_softcap=g_sc,
+                            up_softcap=u_sc,
+                            swiglu_alpha=alpha,
+                            swiglu_limit=limit,
+                            mode=mode,
+                        )
+                        self.assertEqual(y_nv.shape, (m_rows, k_dim))
+                        self.assertEqual(y_nv.dtype, x.dtype)
+                        self.assertEqual(int((~torch.isfinite(y_nv.float())).sum().item()), 0)
+                        cos_nv = _cosine_sim(y_nv, ref_nv_cur)
+                        self.assertGreaterEqual(
+                            cos_nv,
+                            min_cos,
+                            f"NVFP4 MoE cos={cos_nv:.6f} < {min_cos} on M={m_rows} {layout} {act_name} {mode}",
+                        )
+                        if m_rows == 33:
+                            self.assertEqual(float(y_nv[17].float().abs().max().item()), 0.0)
+
+                        y_mx = turing_mxfp4_moe(
+                            x,
+                            mx_w13,
+                            mx_s13,
+                            mx_w2,
+                            mx_s2,
+                            ids_arg,
+                            topk_weights,
+                            gate_up_layout=layout,
+                            activation=act_name,
+                            gate_softcap=g_sc,
+                            up_softcap=u_sc,
+                            swiglu_alpha=alpha,
+                            swiglu_limit=limit,
+                            mode=mode,
+                        )
+                        self.assertEqual(int((~torch.isfinite(y_mx.float())).sum().item()), 0)
+                        cos_mx = _cosine_sim(y_mx, ref_mx)
+                        self.assertGreaterEqual(
+                            cos_mx,
+                            min_cos,
+                            f"MXFP4 MoE cos={cos_mx:.6f} < {min_cos} on M={m_rows} {layout} {act_name} {mode}",
+                        )
+
+    def test_moe_production_inkling2_and_128expert_mxfp4_and_zero_sync(self) -> None:
+        torch.manual_seed(404)
+        # 1. Exact Inkling-2-Mini NVFP4 MoE shape: (E=128, top_k=8, K=2304, N_inter=1152)
+        e_ink, topk_ink, k_ink, n_ink = 128, 8, 2304, 1152
+        w13_fp4_ink = torch.randint(0, 256, (e_ink, 2 * n_ink, k_ink // 2), device="cuda", dtype=torch.uint8)
+        s13_u8_ink = torch.randint(40, 72, (e_ink, 2 * n_ink, k_ink // 16), device="cuda", dtype=torch.uint8)
+        s13_ink = s13_u8_ink.view(torch.float8_e4m3fn)
+        gs13_ink = torch.full((e_ink,), 1.0 / 256.0, device="cuda", dtype=torch.float32)
+
+        w2_fp4_ink = torch.randint(0, 256, (e_ink, k_ink, n_ink // 2), device="cuda", dtype=torch.uint8)
+        s2_u8_ink = torch.randint(40, 72, (e_ink, k_ink, n_ink // 16), device="cuda", dtype=torch.uint8)
+        s2_ink = s2_u8_ink.view(torch.float8_e4m3fn)
+        gs2_ink = torch.full((e_ink,), 1.0 / 256.0, device="cuda", dtype=torch.float32)
+
+        for m_rows in (1, 2, 4, 8, 16, 33, 128, 512):
+            x = torch.randn(m_rows, k_ink, device="cuda", dtype=torch.bfloat16)
+            if m_rows in (1, 33):
+                x[:, :16] = 8.0e4
+                x[:, 32:48] = -8.0e4
+            ids = torch.randint(0, e_ink, (m_rows, topk_ink), device="cuda", dtype=torch.int32)
+            ids[0, -1] = e_ink  # Inkling-2-Mini skipped expert convention (e == num_experts)
+            wts = torch.softmax(torch.randn(m_rows, topk_ink, device="cuda", dtype=torch.float32), dim=-1)
+
+            ref = _fp32_moe_ref(
+                x,
+                w13_fp4_ink,
+                s13_ink,
+                gs13_ink,
+                w2_fp4_ink,
+                s2_ink,
+                gs2_ink,
+                ids,
+                wts,
+                fmt="nvfp4",
+                gate_up_layout="interleaved",
+                activation="softcapped_swiglu",
+                gate_softcap=4.0,
+                up_softcap=25.0,
+            )
+            modes = ("auto", "gemv", "hmma", "imma") if m_rows <= 16 else ("auto", "hmma", "imma")
+            for mode in modes:
+                y = turing_nvfp4_moe(
+                    x,
+                    w13_fp4_ink,
+                    s13_ink,
+                    gs13_ink,
+                    w2_fp4_ink,
+                    s2_ink,
+                    gs2_ink,
+                    ids,
+                    wts,
+                    gate_up_layout="interleaved",
+                    activation="softcapped_swiglu",
+                    gate_softcap=4.0,
+                    up_softcap=25.0,
+                    mode=mode,
+                )
+                self.assertEqual(int((~torch.isfinite(y.float())).sum().item()), 0)
+                min_cos = 0.998 if mode == "imma" else 0.9999
+                cos = _cosine_sim(y, ref)
+                self.assertGreaterEqual(cos, min_cos, f"Inkling-2-Mini M={m_rows} mode={mode} cos={cos:.6f}")
+
+        # Verify strict zero CPU-GPU synchronization under sync_debug_mode("error")
+        _ = load_extension()
+        x_sync = torch.randn(2, 16, k_ink, device="cuda", dtype=torch.bfloat16)
+        ids_sync = torch.randint(0, e_ink, (2, 16, topk_ink), device="cuda", dtype=torch.int64)
+        wts_sync = torch.softmax(torch.randn(2, 16, topk_ink, device="cuda", dtype=torch.float32), dim=-1)
+        prev_sync_mode = torch.cuda.get_sync_debug_mode()
+        torch.cuda.synchronize()
+        try:
+            torch.cuda.set_sync_debug_mode("error")
+            for mode in ("auto", "gemv", "hmma", "imma"):
+                y_s = turing_nvfp4_moe(
+                    x_sync,
+                    w13_fp4_ink,
+                    s13_ink,
+                    gs13_ink,
+                    w2_fp4_ink,
+                    s2_ink,
+                    gs2_ink,
+                    ids_sync,
+                    wts_sync,
+                    activation="softcapped_swiglu",
+                    gate_softcap=4.0,
+                    up_softcap=25.0,
+                    mode=mode,
+                )
+                self.assertEqual(y_s.shape, (2, 16, k_ink))
+        finally:
+            torch.cuda.set_sync_debug_mode(prev_sync_mode)
+
+        del w13_fp4_ink, s13_u8_ink, s13_ink, w2_fp4_ink, s2_u8_ink, s2_ink
+        torch.cuda.empty_cache()
+
+        # 2. Exact 128-expert OCP MXFP4 MoE shape: (E=128, top_k=4, K=2880, N_inter=2880)
+        e_mx, topk_mx, k_mx, n_mx = 128, 4, 2880, 2880
+        w13_fp4_mx = torch.randint(0, 256, (e_mx, 2 * n_mx, k_mx // 2), device="cuda", dtype=torch.uint8)
+        s13_mx = torch.randint(118, 125, (e_mx, 2 * n_mx, k_mx // 32), device="cuda", dtype=torch.uint8)
+        w2_fp4_mx = torch.randint(0, 256, (e_mx, k_mx, n_mx // 2), device="cuda", dtype=torch.uint8)
+        s2_mx = torch.randint(118, 125, (e_mx, k_mx, n_mx // 32), device="cuda", dtype=torch.uint8)
+
+        for m_rows in (1, 2, 4, 8, 16, 33, 128, 512):
+            x = torch.randn(m_rows, k_mx, device="cuda", dtype=torch.bfloat16)
+            if m_rows in (4, 128):
+                x[:, :16] = 8.0e4
+                x[:, 32:48] = -8.0e4
+            ids = torch.randint(0, e_mx, (m_rows, topk_mx), device="cuda", dtype=torch.int32)
+            ids[0, -1] = -1
+            wts = torch.softmax(torch.randn(m_rows, topk_mx, device="cuda", dtype=torch.float32), dim=-1)
+
+            ref = _fp32_moe_ref(
+                x,
+                w13_fp4_mx,
+                s13_mx,
+                None,
+                w2_fp4_mx,
+                s2_mx,
+                None,
+                ids,
+                wts,
+                fmt="mxfp4",
+                gate_up_layout="split",
+                activation="clamped_swiglu",
+                swiglu_alpha=1.702,
+                swiglu_limit=7.0,
+            )
+            modes = ("auto", "gemv", "hmma", "imma") if m_rows <= 16 else ("auto", "hmma", "imma")
+            for mode in modes:
+                prev_mode = torch.cuda.get_sync_debug_mode()
+                torch.cuda.synchronize()
+                try:
+                    if m_rows in (1, 128):
+                        torch.cuda.set_sync_debug_mode("error")
+                    y = turing_mxfp4_moe(
+                        x,
+                        w13_fp4_mx,
+                        s13_mx,
+                        w2_fp4_mx,
+                        s2_mx,
+                        ids,
+                        wts,
+                        gate_up_layout="split",
+                        activation="clamped_swiglu",
+                        swiglu_alpha=1.702,
+                        swiglu_limit=7.0,
+                        mode=mode,
+                    )
+                finally:
+                    torch.cuda.set_sync_debug_mode(prev_mode)
+                self.assertEqual(int((~torch.isfinite(y.float())).sum().item()), 0)
+                min_cos = 0.998 if mode == "imma" else 0.9999
+                cos = _cosine_sim(y, ref)
+                self.assertGreaterEqual(cos, min_cos, f"128-expert MXFP4 M={m_rows} mode={mode} cos={cos:.6f}")
+
+        del w13_fp4_mx, s13_mx, w2_fp4_mx, s2_mx
+        torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
