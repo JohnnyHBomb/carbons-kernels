@@ -866,6 +866,9 @@ def turing_nvfp4_moe(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
+    apply_w2_bias: bool = True,
     gate_up_layout: GateUpLayout = "interleaved",
     activation: MoeActivation = "swiglu",
     gate_softcap: float = 0.0,
@@ -877,10 +880,11 @@ def turing_nvfp4_moe(
 ) -> torch.Tensor:
     """Zero-CPU-sync fused Top-K Grouped NVFP4 MoE on SM 7.5 (Turing).
 
-    Executes `sum_{slot} topk_weights[:, slot] * (act(x @ W_gate[e].T, x @ W_up[e].T) @ W_2[e].T)`
+    Executes `sum_{slot} topk_weights[:, slot] * (act(x @ W_gate[e].T + b_gate[e], x @ W_up[e].T + b_up[e]) @ W_2[e].T + b_2[e])`
     without `.tolist()`, `one_hot`, `nonzero`, or `torch.where` host synchronizations.
     Any expert index `e < 0` or `e >= E` in `topk_ids` is treated as a skipped/padded slot
-    contributing `0.0` to the FP32 accumulator.
+    contributing `0.0` to the FP32 accumulator. When `apply_w2_bias=False` (e.g. `tp_rank != 0`),
+    `w2_bias` is suppressed so Tensor-Parallel AllReduce sums `w2_bias` once rather than `TP` times.
 
     Gate/Up Weight Layouts (`w13_fp4` shape `[E, 2 * N_inter, ceil(K / 2)]`):
       - `"interleaved"` (default): even rows `[0, 2, 4, ...]` are `gate`, odd rows `[1, 3, 5, ...]` are `up`.
@@ -901,6 +905,8 @@ def turing_nvfp4_moe(
     s13_c = w13_scale_e4m3 if w13_scale_e4m3.is_contiguous() else w13_scale_e4m3.contiguous()
     w2_c = w2_fp4 if w2_fp4.is_contiguous() else w2_fp4.contiguous()
     s2_c = w2_scale_e4m3 if w2_scale_e4m3.is_contiguous() else w2_scale_e4m3.contiguous()
+    b13_c = None if w13_bias is None else (w13_bias if w13_bias.is_contiguous() else w13_bias.contiguous())
+    b2_c = None if w2_bias is None else (w2_bias if w2_bias.is_contiguous() else w2_bias.contiguous())
     out_str = _normalize_out_dtype(out_dtype, x.dtype)
 
     if isinstance(w13_global_scale, torch.Tensor):
@@ -937,6 +943,9 @@ def turing_nvfp4_moe(
         float(swiglu_limit),
         str(mode),
         out_str,
+        b13_c,
+        b2_c,
+        bool(apply_w2_bias),
     )
     return out_2d.reshape(*orig_shape)
 
@@ -950,6 +959,9 @@ def turing_mxfp4_moe(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     *,
+    w13_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
+    apply_w2_bias: bool = True,
     gate_up_layout: GateUpLayout = "interleaved",
     activation: MoeActivation = "swiglu",
     gate_softcap: float = 0.0,
@@ -961,9 +973,10 @@ def turing_mxfp4_moe(
 ) -> torch.Tensor:
     """Zero-CPU-sync fused Top-K Grouped OCP MXFP4 MoE on SM 7.5 (Turing).
 
-    Executes `sum_{slot} topk_weights[:, slot] * (act(x @ W_gate[e].T, x @ W_up[e].T) @ W_2[e].T)`
+    Executes `sum_{slot} topk_weights[:, slot] * (act(x @ W_gate[e].T + b_gate[e], x @ W_up[e].T + b_up[e]) @ W_2[e].T + b_2[e])`
     with packed `E2M1` nibbles + per-32 `E8M0` block scales (`uint8`), zero host synchronizations,
     and FP32 accumulation across `top_k`. Any expert index `e < 0` or `e >= E` is skipped (`0.0`).
+    When `apply_w2_bias=False` (e.g. `tp_rank != 0`), `w2_bias` is suppressed to prevent TP bias doubling.
 
     Gate/Up Weight Layouts (`w13_fp4` shape `[E, 2 * N_inter, ceil(K / 2)]`):
       - `"interleaved"` (default): even rows `[0, 2, 4, ...]` are `gate`, odd rows `[1, 3, 5, ...]` are `up`.
@@ -983,6 +996,8 @@ def turing_mxfp4_moe(
     s13_c = w13_scale_e8m0 if w13_scale_e8m0.is_contiguous() else w13_scale_e8m0.contiguous()
     w2_c = w2_fp4 if w2_fp4.is_contiguous() else w2_fp4.contiguous()
     s2_c = w2_scale_e8m0 if w2_scale_e8m0.is_contiguous() else w2_scale_e8m0.contiguous()
+    b13_c = None if w13_bias is None else (w13_bias if w13_bias.is_contiguous() else w13_bias.contiguous())
+    b2_c = None if w2_bias is None else (w2_bias if w2_bias.is_contiguous() else w2_bias.contiguous())
     out_str = _normalize_out_dtype(out_dtype, x.dtype)
 
     out_2d = load_extension().turing_mxfp4_moe_cuda(
@@ -1001,5 +1016,8 @@ def turing_mxfp4_moe(
         float(swiglu_limit),
         str(mode),
         out_str,
+        b13_c,
+        b2_c,
+        bool(apply_w2_bias),
     )
     return out_2d.reshape(*orig_shape)

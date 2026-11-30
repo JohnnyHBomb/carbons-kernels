@@ -904,6 +904,72 @@ class TestMXFP4GpuParity(unittest.TestCase):
         del w13_fp4_mx, s13_mx, w2_fp4_mx, s2_mx
         torch.cuda.empty_cache()
 
+    def test_mxfp4_moe_expert_biases_and_tp2_gating(self) -> None:
+        torch.manual_seed(20261130)
+        num_experts, k_dim, n_inter, top_k = 16, 256, 128, 4
+        w13_raw = torch.randn(num_experts, 2 * n_inter, k_dim, device="cuda", dtype=torch.bfloat16) * 0.25
+        w2_raw = torch.randn(num_experts, k_dim, n_inter, device="cuda", dtype=torch.bfloat16) * 0.25
+        b13 = torch.randn(num_experts, 2 * n_inter, device="cuda", dtype=torch.bfloat16) * 0.8
+        b2 = torch.randn(num_experts, k_dim, device="cuda", dtype=torch.bfloat16) * 0.8
+
+        w13_fp4, s13 = pack_mxfp4(w13_raw.reshape(-1, k_dim))
+        w13_fp4 = w13_fp4.view(num_experts, 2 * n_inter, -1)
+        s13 = s13.view(num_experts, 2 * n_inter, -1)
+
+        w2_fp4, s2 = pack_mxfp4(w2_raw.reshape(-1, n_inter))
+        w2_fp4 = w2_fp4.view(num_experts, k_dim, -1)
+        s2 = s2.view(num_experts, k_dim, -1)
+
+        for m_rows in (1, 4, 48):
+            x = torch.randn(m_rows, k_dim, device="cuda", dtype=torch.bfloat16)
+            logits = torch.randn(m_rows, num_experts, device="cuda", dtype=torch.float32)
+            top_v, ids = torch.topk(logits, top_k, dim=-1)
+            wts = torch.softmax(top_v, dim=-1).to(torch.bfloat16)
+
+            # Exact FP32 reference with w13_bias & w2_bias
+            ref = torch.zeros((m_rows, k_dim), device="cuda", dtype=torch.float32)
+            for e in range(num_experts):
+                tok_i, slot_i = torch.where(ids == e)
+                if tok_i.numel() == 0:
+                    continue
+                w13_deq = dequant_mxfp4_ref(w13_fp4[e], s13[e], k_dim=k_dim, out_dtype=torch.float32)
+                w2_deq = dequant_mxfp4_ref(w2_fp4[e], s2[e], k_dim=n_inter, out_dtype=torch.float32)
+                pre = x[tok_i].float() @ w13_deq.t() + b13[e].float()
+                h = _moe_activation_ref(pre[:, 0::2], pre[:, 1::2], "clamped_swiglu", swiglu_alpha=1.702, swiglu_limit=7.0)
+                out_e = (h @ w2_deq.t() + b2[e].float()) * wts[tok_i, slot_i].float().unsqueeze(-1)
+                ref.index_add_(0, tok_i, out_e)
+
+            modes = ("gemv", "gemv_opt_a", "gemv_opt_b_atomic", "hmma", "imma") if m_rows <= 16 else ("hmma", "imma")
+            for mode in modes:
+                y = turing_mxfp4_moe(
+                    x, w13_fp4, s13, w2_fp4, s2, ids, wts,
+                    w13_bias=b13, w2_bias=b2, apply_w2_bias=True,
+                    gate_up_layout="interleaved", activation="clamped_swiglu",
+                    swiglu_alpha=1.702, swiglu_limit=7.0, mode=mode, out_dtype="fp32",
+                )
+                min_cos = 0.9985 if mode == "imma" else 0.99999
+                self.assertGreaterEqual(_cosine_sim(y, ref), min_cos, f"M={m_rows} mode={mode}")
+
+            # Verify TP=2 sharding (N_inter split in half, apply_w2_bias=(rank == 0))
+            half_n = n_inter // 2
+            y0 = turing_mxfp4_moe(
+                x, w13_fp4[:, : 2 * half_n, :], s13[:, : 2 * half_n, :],
+                w2_fp4[:, :, : half_n // 2].contiguous(), s2[:, :, : half_n // 32].contiguous(),
+                ids, wts,
+                w13_bias=b13[:, : 2 * half_n], w2_bias=b2, apply_w2_bias=True,
+                gate_up_layout="interleaved", activation="clamped_swiglu",
+                swiglu_alpha=1.702, swiglu_limit=7.0, mode="auto", out_dtype="fp32",
+            )
+            y1 = turing_mxfp4_moe(
+                x, w13_fp4[:, 2 * half_n :, :], s13[:, 2 * half_n :, :],
+                w2_fp4[:, :, half_n // 2 :].contiguous(), s2[:, :, half_n // 32 :].contiguous(),
+                ids, wts,
+                w13_bias=b13[:, 2 * half_n :], w2_bias=b2, apply_w2_bias=False,
+                gate_up_layout="interleaved", activation="clamped_swiglu",
+                swiglu_alpha=1.702, swiglu_limit=7.0, mode="auto", out_dtype="fp32",
+            )
+            self.assertGreaterEqual(_cosine_sim(y0 + y1, ref), 0.99999, f"TP=2 sum M={m_rows}")
+
 
 if __name__ == "__main__":
     unittest.main()
