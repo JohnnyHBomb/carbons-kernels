@@ -895,3 +895,306 @@ def turing_fp8_gate_up_swiglu_pack_prepacked_x(
     gu = gate_up_linear.forward_prepacked_x(x_fp16, s_x)
     gate, up = gu.split((mlp_dim, mlp_dim), dim=-1)
     return fused_swiglu_pack_bf16(gate.contiguous(), up.contiguous())
+
+
+# ===========================================================================
+# Pass #4B: Native SM 7.5 MXFP8 GEMM & Zero-Sync Grouped FP8 / MXFP8 MoE
+# ===========================================================================
+
+MXFP8GemmMode = Literal["auto", "gemv", "hmma", "fused"]
+MoEMode = Literal["auto", "decode", "decode_det", "decode_atomic", "prefill"]
+GateUpLayout = Literal["interleaved", "split"]
+MoEActivation = Literal["swiglu", "softcapped_swiglu"]
+OutDtypeArg = OutDtype | torch.dtype | None
+
+_E8M0_DTYPES: tuple[torch.dtype, ...] = (
+    (torch.uint8, torch.float8_e8m0fnu) if hasattr(torch, "float8_e8m0fnu") else (torch.uint8,)
+)
+
+
+def _normalize_out_dtype_arg(out_dtype: OutDtypeArg, default_dtype: torch.dtype) -> tuple[OutDtype, torch.dtype]:
+    target = default_dtype if out_dtype is None else out_dtype
+    if target in ("fp16", torch.float16):
+        return "fp16", torch.float16
+    if target in ("bf16", torch.bfloat16):
+        return "bf16", torch.bfloat16
+    if target in ("fp32", torch.float32):
+        return "fp32", torch.float32
+    raise ValueError(f"Unsupported out_dtype={out_dtype!r}; expected 'fp16', 'bf16', 'fp32', or torch.dtype")
+
+
+def _as_contig_u8_e8m0(scale_e8m0: torch.Tensor, name: str) -> torch.Tensor:
+    if scale_e8m0.dtype not in _E8M0_DTYPES:
+        raise ValueError(f"{name} must have dtype uint8 or float8_e8m0fnu, got {scale_e8m0.dtype}")
+    s_u8 = scale_e8m0.view(torch.uint8)
+    return s_u8 if s_u8.is_contiguous() else s_u8.contiguous()
+
+
+def decode_ue8m0_to_f32(scale_e8m0: torch.Tensor) -> torch.Tensor:
+    """Decode an OCP MX v1.0 UE8M0 tensor (`uint8` or `float8_e8m0fnu`) into exact IEEE FP32 (`0->2^-127, 255->NaN`)."""
+    raw = _as_contig_u8_e8m0(scale_e8m0, "scale_e8m0").to(torch.int32)
+    bits = torch.where(
+        raw == 0,
+        torch.tensor(0x00400000, dtype=torch.int32, device=raw.device),
+        torch.where(
+            raw == 255,
+            torch.tensor(0x7FC00000, dtype=torch.int32, device=raw.device),
+            raw << 23,
+        ),
+    )
+    return bits.view(torch.float32)
+
+
+def quantize_mxfp8(
+    x: torch.Tensor,
+    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize `[..., K]` tensor into OCP MXFP8 (`float8_e4m3fn` + per-32 `UE8M0` `uint8` scales)."""
+    if x.dim() < 2:
+        raise ValueError(f"quantize_mxfp8 expects dim >= 2, got shape {tuple(x.shape)}")
+    max_val = _fp8_max_finite(fp8_dtype)
+    max_pow2_exp = 8 if fp8_dtype == torch.float8_e4m3fn else 15
+    orig_shape = x.shape
+    k_cols = orig_shape[-1]
+    rows = x.numel() // k_cols
+    num_blocks = (k_cols + 31) // 32
+    k_pad = num_blocks * 32
+
+    x_f32 = x.reshape(rows, k_cols).float()
+    if k_pad > k_cols:
+        x_f32 = torch.nn.functional.pad(x_f32, (0, k_pad - k_cols), value=0.0)
+    blocks = x_f32.view(rows, num_blocks, 32)
+    amax = blocks.abs().amax(dim=-1)
+
+    _, frexp_exp = torch.frexp(amax)
+    unbiased_exp = frexp_exp.to(torch.int32) - 1
+    shared_exp = (unbiased_exp - max_pow2_exp).clamp(-127, 127)
+    # Bump shared_exp by +1 if amax exceeds max_val * 2^shared_exp (e.g. mantissa > 1.75 for E4M3)
+    raw_cand = (shared_exp + 127).clamp(0, 254).to(torch.uint8)
+    cand_scale = decode_ue8m0_to_f32(raw_cand)
+    shared_exp = torch.where(amax > max_val * cand_scale, (shared_exp + 1).clamp(-127, 127), shared_exp)
+
+    raw_e8m0 = torch.where(
+        amax > 0.0,
+        (shared_exp + 127).to(torch.uint8),
+        torch.tensor(127, dtype=torch.uint8, device=x.device),
+    )
+    raw_e8m0 = torch.where(
+        torch.isfinite(amax),
+        raw_e8m0,
+        torch.tensor(255, dtype=torch.uint8, device=x.device),
+    )
+
+    scale_f32 = decode_ue8m0_to_f32(raw_e8m0)
+    inv_scale = torch.where(amax > 0.0, 1.0 / scale_f32, torch.zeros_like(scale_f32))
+    q_pad = (blocks * inv_scale.unsqueeze(-1)).clamp(-max_val, max_val).view(rows, k_pad)
+    q = q_pad[:, :k_cols].to(fp8_dtype).reshape(orig_shape).contiguous()
+    s = raw_e8m0.reshape(*orig_shape[:-1], num_blocks).contiguous()
+    return q, s
+
+
+def turing_mxfp8_gemm(
+    a: torch.Tensor,
+    w_fp8: torch.Tensor,
+    scale_e8m0: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    mode: MXFP8GemmMode = "auto",
+    out_dtype: OutDtypeArg = "bf16",
+) -> torch.Tensor:
+    """Compute `a @ (w_fp8 * 2^(scale_e8m0 - 127)).T [+ bias]` on SM 7.5 with zero unpacked weight HBM."""
+    if a.dim() < 2 or w_fp8.dim() != 2 or scale_e8m0.dim() != 2:
+        raise ValueError(
+            f"Expected a.dim() >= 2, w_fp8.dim() == 2, scale_e8m0.dim() == 2; "
+            f"got {a.dim()}D, {w_fp8.dim()}D, {scale_e8m0.dim()}D"
+        )
+    out_str, out_torch_dt = _normalize_out_dtype_arg(out_dtype, a.dtype)
+    orig_a_shape = a.shape
+    k_dim = orig_a_shape[-1]
+    n_dim = w_fp8.shape[0]
+    a_2d = a.reshape(-1, k_dim)
+    if a_2d.shape[0] == 0:
+        return torch.empty((*orig_a_shape[:-1], n_dim), device=a.device, dtype=out_torch_dt)
+
+    if not a_2d.is_contiguous():
+        a_2d = a_2d.contiguous()
+    w_2d = w_fp8 if w_fp8.is_contiguous() else w_fp8.contiguous()
+    s_2d = _as_contig_u8_e8m0(scale_e8m0, "scale_e8m0")
+    bias_f32 = _normalize_bias(bias, n_dim)
+
+    ext = load_extension()
+    out_2d = ext.turing_mxfp8_gemm_ext(a_2d, w_2d, s_2d, bias_f32, mode, out_str)
+    return out_2d.reshape(*orig_a_shape[:-1], n_dim)
+
+
+def _validate_moe_common(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    gate_up_layout: str,
+    activation: str,
+    out_dtype: OutDtypeArg,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[int, ...], int, int, bool, bool, OutDtype, torch.dtype]:
+    if x.dim() < 2:
+        raise ValueError(f"Expected x.dim() >= 2, got {x.dim()}D")
+    if gate_up_layout not in ("interleaved", "split"):
+        raise ValueError(f"gate_up_layout must be 'interleaved' or 'split', got {gate_up_layout!r}")
+    if activation not in ("swiglu", "softcapped_swiglu"):
+        raise ValueError(f"activation must be 'swiglu' or 'softcapped_swiglu', got {activation!r}")
+
+    orig_x_shape = tuple(x.shape)
+    k_dim = orig_x_shape[-1]
+    x_2d = x.reshape(-1, k_dim)
+    if not x_2d.is_contiguous():
+        x_2d = x_2d.contiguous()
+    m_dim = x_2d.shape[0]
+
+    if topk_ids.dim() < 2 or topk_weights.dim() < 2:
+        raise ValueError("topk_ids and topk_weights must have dim >= 2")
+    top_k = topk_ids.shape[-1]
+    ids_2d = topk_ids.reshape(-1, top_k)
+    weights_2d = topk_weights.reshape(-1, topk_weights.shape[-1])
+    if ids_2d.shape != (m_dim, top_k) or weights_2d.shape != (m_dim, top_k):
+        raise ValueError(
+            f"topk_ids {tuple(topk_ids.shape)} and topk_weights {tuple(topk_weights.shape)} "
+            f"must flatten to ({m_dim}, {top_k})"
+        )
+    if not ids_2d.is_contiguous():
+        ids_2d = ids_2d.contiguous()
+    if not weights_2d.is_contiguous():
+        weights_2d = weights_2d.contiguous()
+
+    out_str, out_torch_dt = _normalize_out_dtype_arg(out_dtype, x.dtype)
+    interleaved = gate_up_layout == "interleaved"
+    use_softcap = activation == "softcapped_swiglu"
+    return (
+        x_2d,
+        ids_2d,
+        weights_2d,
+        orig_x_shape,
+        m_dim,
+        k_dim,
+        interleaved,
+        use_softcap,
+        out_str,
+        out_torch_dt,
+    )
+
+
+def turing_mxfp8_moe(
+    x: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale_e8m0: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale_e8m0: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    gate_up_layout: GateUpLayout = "interleaved",
+    activation: MoEActivation = "swiglu",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    mode: MoEMode = "auto",
+    out_dtype: OutDtypeArg = None,
+) -> torch.Tensor:
+    """Zero-CPU-sync Top-K Grouped OCP MXFP8 (`E4M3 + UE8M0`) MoE on SM 7.5."""
+    (
+        x_2d,
+        ids_2d,
+        weights_2d,
+        orig_x_shape,
+        m_dim,
+        k_dim,
+        interleaved,
+        use_softcap,
+        out_str,
+        out_torch_dt,
+    ) = _validate_moe_common(x, topk_ids, topk_weights, gate_up_layout, activation, out_dtype)
+
+    if m_dim == 0:
+        return torch.empty(orig_x_shape, device=x.device, dtype=out_torch_dt)
+
+    w13_c = w13_fp8 if w13_fp8.is_contiguous() else w13_fp8.contiguous()
+    w2_c = w2_fp8 if w2_fp8.is_contiguous() else w2_fp8.contiguous()
+    s13_c = _as_contig_u8_e8m0(w13_scale_e8m0, "w13_scale_e8m0")
+    s2_c = _as_contig_u8_e8m0(w2_scale_e8m0, "w2_scale_e8m0")
+
+    ext = load_extension()
+    out_2d = ext.turing_fp8_moe_ext(
+        x_2d,
+        w13_c,
+        s13_c,
+        w2_c,
+        s2_c,
+        ids_2d,
+        weights_2d,
+        True,
+        interleaved,
+        use_softcap,
+        float(gate_softcap),
+        float(up_softcap),
+        mode,
+        out_str,
+    )
+    return out_2d.reshape(*orig_x_shape[:-1], k_dim)
+
+
+def turing_fp8_block128_moe(
+    x: torch.Tensor,
+    w13_fp8: torch.Tensor,
+    w13_scale_inv: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale_inv: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    *,
+    gate_up_layout: GateUpLayout = "split",
+    activation: MoEActivation = "swiglu",
+    gate_softcap: float = 0.0,
+    up_softcap: float = 0.0,
+    mode: MoEMode = "auto",
+    out_dtype: OutDtypeArg = None,
+) -> torch.Tensor:
+    """Zero-CPU-sync Top-K Grouped DeepSeek/Qwen Block-128 (`E4M3 + 128x128 scale_inv`) MoE on SM 7.5."""
+    (
+        x_2d,
+        ids_2d,
+        weights_2d,
+        orig_x_shape,
+        m_dim,
+        k_dim,
+        interleaved,
+        use_softcap,
+        out_str,
+        out_torch_dt,
+    ) = _validate_moe_common(x, topk_ids, topk_weights, gate_up_layout, activation, out_dtype)
+
+    if m_dim == 0:
+        return torch.empty(orig_x_shape, device=x.device, dtype=out_torch_dt)
+
+    w13_c = w13_fp8 if w13_fp8.is_contiguous() else w13_fp8.contiguous()
+    w2_c = w2_fp8 if w2_fp8.is_contiguous() else w2_fp8.contiguous()
+    s13_f = w13_scale_inv if w13_scale_inv.dtype == torch.float32 else w13_scale_inv.float()
+    s2_f = w2_scale_inv if w2_scale_inv.dtype == torch.float32 else w2_scale_inv.float()
+    s13_c = s13_f if s13_f.is_contiguous() else s13_f.contiguous()
+    s2_c = s2_f if s2_f.is_contiguous() else s2_f.contiguous()
+
+    ext = load_extension()
+    out_2d = ext.turing_fp8_moe_ext(
+        x_2d,
+        w13_c,
+        s13_c,
+        w2_c,
+        s2_c,
+        ids_2d,
+        weights_2d,
+        False,
+        interleaved,
+        use_softcap,
+        float(gate_softcap),
+        float(up_softcap),
+        mode,
+        out_str,
+    )
+    return out_2d.reshape(*orig_x_shape[:-1], k_dim)
+

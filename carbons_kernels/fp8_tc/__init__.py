@@ -1,18 +1,23 @@
-"""SM 7.5 (Turing) lossless register-unpack Ada FP8 (`E4M3` / `E5M2`) Tensor Core GEMM & Linear."""
+"""SM 7.5 (Turing) lossless register-unpack Ada FP8, OCP MXFP8, & Zero-Sync Grouped MoE Tensor Core kernels."""
 
 from .turing_fp8_tc import (
     TuringFP8FrozenLinearFunction,
     TuringFP8Linear,
     concat_fp8_linear_weights,
+    decode_ue8m0_to_f32,
     load_extension,
     quantize_fp8_block128,
     quantize_fp8_per_channel,
     quantize_fp8_per_tensor,
+    quantize_mxfp8,
     turing_fp8_block128_gemm,
+    turing_fp8_block128_moe,
     turing_fp8_gate_up_swiglu_pack_prepacked_x,
     turing_fp8_gemm,
     turing_fp8_linear_prepacked_x,
     turing_fp8_qkv_prepacked_x,
+    turing_mxfp8_gemm,
+    turing_mxfp8_moe,
     unpack_fp8_to_fp16,
 )
 
@@ -20,14 +25,19 @@ __all__ = [
     "TuringFP8FrozenLinearFunction",
     "TuringFP8Linear",
     "concat_fp8_linear_weights",
+    "decode_ue8m0_to_f32",
     "load_extension",
     "quantize_fp8_block128",
     "quantize_fp8_per_channel",
     "quantize_fp8_per_tensor",
+    "quantize_mxfp8",
     "turing_fp8_block128_gemm",
+    "turing_fp8_block128_moe",
     "turing_fp8_gate_up_swiglu_pack_prepacked_x",
     "turing_fp8_gemm",
     "turing_fp8_linear_prepacked_x",
     "turing_fp8_qkv_prepacked_x",
+    "turing_mxfp8_gemm",
+    "turing_mxfp8_moe",
     "unpack_fp8_to_fp16",
 ]
