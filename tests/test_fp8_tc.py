@@ -688,12 +688,13 @@ class TestFP8GpuParity(unittest.TestCase):
             else:
                 gate = gu[:, :n_inter]
                 up = gu[:, n_inter:]
+            raw_gate = gate
             if activation == "softcapped_swiglu":
                 if gate_softcap > 0.0:
                     gate = gate_softcap * torch.tanh(gate / gate_softcap)
                 if up_softcap > 0.0:
                     up = up_softcap * torch.tanh(up / up_softcap)
-            h = torch.nn.functional.silu(gate) * up
+            h = gate * torch.sigmoid(raw_gate) * up
             w2_deq = w2_fp8[e].float() * s2
             ye = (h @ w2_deq.t()) * ws[tok_idx, slot_idx].unsqueeze(-1)
             out.index_add_(0, tok_idx, ye)

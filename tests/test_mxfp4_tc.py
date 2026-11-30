@@ -43,11 +43,12 @@ def _moe_activation_ref(
     if activation == "swiglu":
         return F.silu(g) * u
     if activation == "softcapped_swiglu":
+        raw_g = g
         if gate_softcap > 0.0:
             g = gate_softcap * torch.tanh(g / gate_softcap)
         if up_softcap > 0.0:
             u = up_softcap * torch.tanh(u / up_softcap)
-        return F.silu(g) * u
+        return g * torch.sigmoid(raw_g) * u
     if activation == "clamped_swiglu":
         g_c = torch.clamp(g, max=swiglu_limit)
         u_c = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)

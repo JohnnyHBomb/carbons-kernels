@@ -2990,7 +2990,9 @@ __device__ __forceinline__ float read_topk_weight(const void* ptr, int w_dtype_c
 
 __device__ __forceinline__ float apply_moe_act_f32(
     float gate, float up, bool use_softcap, float gate_softcap, float up_softcap) {
+    const float raw_gate = gate;
     if (use_softcap) {
+        // Inkling2LoopSoftcappedSwiGLU: sigmoid sees raw gate; softcap bounds linear gate & up.
         if (gate_softcap > 0.0f) {
             gate = gate_softcap * tanhf(gate / gate_softcap);
         }
@@ -2998,8 +3000,8 @@ __device__ __forceinline__ float apply_moe_act_f32(
             up = up_softcap * tanhf(up / up_softcap);
         }
     }
-    float silu_g = gate / (1.0f + expf(-gate));
-    return silu_g * up;
+    const float sig = (raw_gate < -88.0f) ? 0.0f : (1.0f / (1.0f + expf(-raw_gate)));
+    return gate * sig * up;
 }
 
 __global__ __launch_bounds__(256) void cast_f32_to_out_kernel(

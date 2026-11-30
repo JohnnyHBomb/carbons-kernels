@@ -145,9 +145,16 @@ class CarbonBF16Linear(nn.Module):
 
 
 def _resolve_softcaps(act_fn: nn.Module, config: Any) -> tuple[float, float]:
-    gate_cap = getattr(act_fn, "gate_softcap", getattr(act_fn, "gate_cap", getattr(config, "mlp_gate_softcap", 4.0)))
-    up_cap = getattr(act_fn, "up_softcap", getattr(act_fn, "up_cap", getattr(config, "mlp_up_softcap", 25.0)))
-    return float(gate_cap), float(up_cap)
+    def _unwrap(val: Any, default: float) -> float:
+        if val is None:
+            return default
+        if hasattr(val, "softcap"):
+            val = val.softcap
+        return float(val)
+
+    gate_cap = _unwrap(getattr(act_fn, "gate_softcap", getattr(config, "mlp_gate_softcap", 4.0)), 4.0)
+    up_cap = _unwrap(getattr(act_fn, "up_softcap", getattr(config, "mlp_up_softcap", 25.0)), 25.0)
+    return gate_cap, up_cap
 
 
 class CarbonNVFP4Experts(nn.Module):

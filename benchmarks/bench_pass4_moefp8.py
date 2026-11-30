@@ -213,12 +213,13 @@ def _eager_mxfp8_moe(
 
     def _softcap_swiglu(g: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
         gf = g.float()
+        raw_g = gf
         uf = u.float()
         if gate_softcap > 0.0:
             gf = gate_softcap * torch.tanh(gf / gate_softcap)
         if up_softcap > 0.0:
             uf = up_softcap * torch.tanh(uf / up_softcap)
-        return F.silu(gf) * uf
+        return gf * torch.sigmoid(raw_g) * uf
 
     if x.shape[0] == 1:
         e_ids = topk_ids[0].tolist()
@@ -343,12 +344,13 @@ def _ref_moe_fp32(
             g, u = gu[:, 0::2], gu[:, 1::2]
         else:
             g, u = gu[:, :n_inter], gu[:, n_inter:]
+        raw_g = g
         if softcap:
             if gate_softcap > 0.0:
                 g = gate_softcap * torch.tanh(g / gate_softcap)
             if up_softcap > 0.0:
                 u = up_softcap * torch.tanh(u / up_softcap)
-        h = F.silu(g) * u
+        h = g * torch.sigmoid(raw_g) * u
         ye = (h @ (w2_fp8[e].float() * sc2).t()) * ws[tok_idx, slot_idx].unsqueeze(-1)
         out.index_add_(0, tok_idx, ye)
     return out

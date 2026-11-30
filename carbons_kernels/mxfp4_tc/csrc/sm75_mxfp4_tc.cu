@@ -2445,7 +2445,9 @@ __device__ __forceinline__ float apply_moe_act_f32(
     float swiglu_alpha,
     float swiglu_limit) {
     float alpha = 1.0f;
+    float sig_in = gate;
     if (act_kind == static_cast<int>(MoeActKind::SOFTCAPPED_SWIGLU)) {
+        // Inkling2LoopSoftcappedSwiGLU: sigmoid sees raw gate; softcap bounds linear gate & up.
         if (gate_softcap > 0.0f) {
             gate = gate_softcap * tanhf(gate / gate_softcap);
         }
@@ -2454,10 +2456,11 @@ __device__ __forceinline__ float apply_moe_act_f32(
         }
     } else if (act_kind == static_cast<int>(MoeActKind::CLAMPED_SWIGLU)) {
         gate = fminf(gate, swiglu_limit);
+        sig_in = gate;
         up = fminf(fmaxf(up, -swiglu_limit), swiglu_limit) + 1.0f;
         alpha = swiglu_alpha;
     }
-    const float z = alpha * gate;
+    const float z = alpha * sig_in;
     const float sig = (z < -88.0f) ? 0.0f : (1.0f / (1.0f + expf(-z)));
     return (gate * sig) * up;
 }

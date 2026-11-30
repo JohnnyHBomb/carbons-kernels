@@ -142,11 +142,12 @@ def _apply_act_eager(
     if activation == "swiglu":
         out = F.silu(g) * u
     elif activation == "softcapped_swiglu":
+        raw_g = g
         if gate_softcap > 0.0:
             g = gate_softcap * torch.tanh(g / gate_softcap)
         if up_softcap > 0.0:
             u = up_softcap * torch.tanh(u / up_softcap)
-        out = F.silu(g) * u
+        out = g * torch.sigmoid(raw_g) * u
     elif activation == "clamped_swiglu":
         g_c = torch.clamp(g, max=swiglu_limit)
         u_c = torch.clamp(u, min=-swiglu_limit, max=swiglu_limit)

@@ -889,9 +889,8 @@ def turing_nvfp4_moe(
     Supported Fused FP32 Activations (`activation`):
       - `"swiglu"`: `silu(gate) * up = (gate / (1 + exp(-gate))) * up` in FP32.
       - `"softcapped_swiglu"` (Inkling-2-Mini `Inkling2LoopSoftcappedSwiGLU`):
-        if `gate_softcap > 0`: `gate = gate_softcap * tanh(gate / gate_softcap)`;
-        if `up_softcap > 0`: `up = up_softcap * tanh(up / up_softcap)`;
-        then `silu(gate) * up` in FP32.
+        sigmoid sees raw `gate`; softcaps bound linear `gate` (`gate_softcap * tanh(gate / gate_softcap)`)
+        and `up` (`up_softcap * tanh(up / up_softcap)`): `softcap(gate) * sigmoid(gate) * softcap(up)` in FP32.
       - `"clamped_swiglu"` (OCP MXFP4 MoE):
         `gate_c = min(gate, swiglu_limit)`,
         `up_c = clamp(up, -swiglu_limit, swiglu_limit)`,
@@ -973,9 +972,7 @@ def turing_mxfp4_moe(
     Supported Fused FP32 Activations (`activation`):
       - `"swiglu"`: `silu(gate) * up = (gate / (1 + exp(-gate))) * up` in FP32.
       - `"softcapped_swiglu"`:
-        if `gate_softcap > 0`: `gate = gate_softcap * tanh(gate / gate_softcap)`;
-        if `up_softcap > 0`: `up = up_softcap * tanh(up / up_softcap)`;
-        then `silu(gate) * up` in FP32.
+        `softcap(gate) * sigmoid(raw_gate) * softcap(up)` in FP32 (matching `Inkling2LoopSoftcappedSwiGLU`).
       - `"clamped_swiglu"` (OCP MXFP4 MoE):
         `gate_c = min(gate, swiglu_limit)`,
         `up_c = clamp(up, -swiglu_limit, swiglu_limit)`,
