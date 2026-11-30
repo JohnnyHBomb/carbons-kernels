@@ -144,6 +144,12 @@ class CarbonBF16Linear(nn.Module):
         return out if out.dtype == orig_dtype else out.to(orig_dtype)
 
 
+def _resolve_softcaps(act_fn: nn.Module, config: Any) -> tuple[float, float]:
+    gate_cap = getattr(act_fn, "gate_softcap", getattr(act_fn, "gate_cap", getattr(config, "mlp_gate_softcap", 4.0)))
+    up_cap = getattr(act_fn, "up_softcap", getattr(act_fn, "up_cap", getattr(config, "mlp_up_softcap", 25.0)))
+    return float(gate_cap), float(up_cap)
+
+
 class CarbonNVFP4Experts(nn.Module):
     """Zero-copy NVFP4 MoE experts executed directly on SM 7.5 Tensor Cores (`mxfp4_tc`)."""
 
@@ -156,23 +162,51 @@ class CarbonNVFP4Experts(nn.Module):
         w2_weight: torch.Tensor,
         w2_scale: torch.Tensor,
         w2_factor: torch.Tensor,
+        *,
+        moe_backend: str = "fused",
+        moe_mode: str = "auto",
     ) -> None:
         super().__init__()
         self.num_experts = int(config.n_routed_experts)
         self.act_fn = Inkling2LoopSoftcappedSwiGLU(config)
+        self.gate_softcap, self.up_softcap = _resolve_softcaps(self.act_fn, config)
+        self.moe_backend = moe_backend
+        self.moe_mode = moe_mode
         self.register_buffer("w13_weight", w13_weight.contiguous())
         self.register_buffer("w13_scale", w13_scale.contiguous())
-        self.w13_factor_list = [float(x) for x in w13_factor.detach().float().cpu().tolist()]
+        self.register_buffer("w13_factor", w13_factor.detach().float().contiguous())
+        self.w13_factor_list = [float(x) for x in self.w13_factor.cpu().tolist()]
         self.register_buffer("w2_weight", w2_weight.contiguous())
         self.register_buffer("w2_scale", w2_scale.contiguous())
-        self.w2_factor_list = [float(x) for x in w2_factor.detach().float().cpu().tolist()]
+        self.register_buffer("w2_factor", w2_factor.detach().float().contiguous())
+        self.w2_factor_list = [float(x) for x in self.w2_factor.cpu().tolist()]
 
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
+        if self.moe_backend == "fused":
+            from carbons_kernels.mxfp4_tc import turing_nvfp4_moe
+
+            return turing_nvfp4_moe(
+                hidden_states,
+                self.w13_weight,
+                self.w13_scale,
+                self.w13_factor,
+                self.w2_weight,
+                self.w2_scale,
+                self.w2_factor,
+                top_k_index,
+                top_k_weights,
+                gate_up_layout="interleaved",
+                activation="softcapped_swiglu",
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
+                mode=self.moe_mode,
+            )
+
         from carbons_kernels.mxfp4_tc import turing_nvfp4_gemm
 
-        # Fast M=1 decode path: 1 sync instead of 16 syncs (zero one_hot / nonzero / where)
+        # Legacy eager loop path (kept for paired Pass #4 before/after A/B benchmarks)
         if hidden_states.shape[0] == 1:
             e_ids = top_k_index[0].tolist()
             e_ws = top_k_weights[0].to(torch.float32)
@@ -216,7 +250,7 @@ class CarbonNVFP4Experts(nn.Module):
 
 
 class CarbonMXFP8Experts(nn.Module):
-    """Packed MXFP8 (E4M3 + per-32 UE8M0) MoE experts with on-the-fly active-expert FP16 Tensor Core GEMM."""
+    """Zero-copy OCP MXFP8 (E4M3 + per-32 UE8M0) MoE experts via Pass #4B `turing_mxfp8_moe`."""
 
     def __init__(
         self,
@@ -225,10 +259,16 @@ class CarbonMXFP8Experts(nn.Module):
         w13_scale: torch.Tensor,
         w2_weight: torch.Tensor,
         w2_scale: torch.Tensor,
+        *,
+        moe_backend: str = "fused",
+        moe_mode: str = "auto",
     ) -> None:
         super().__init__()
         self.num_experts = int(config.n_routed_experts)
         self.act_fn = Inkling2LoopSoftcappedSwiGLU(config)
+        self.gate_softcap, self.up_softcap = _resolve_softcaps(self.act_fn, config)
+        self.moe_backend = moe_backend
+        self.moe_mode = moe_mode
         self.register_buffer("w13_weight", w13_weight.contiguous())
         self.register_buffer("w13_scale", w13_scale.contiguous())
         self.register_buffer("w2_weight", w2_weight.contiguous())
@@ -245,6 +285,24 @@ class CarbonMXFP8Experts(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor
     ) -> torch.Tensor:
+        if self.moe_backend == "fused":
+            from carbons_kernels.fp8_tc import turing_mxfp8_moe
+
+            return turing_mxfp8_moe(
+                hidden_states,
+                self.w13_weight,
+                self.w13_scale,
+                self.w2_weight,
+                self.w2_scale,
+                top_k_index,
+                top_k_weights,
+                gate_up_layout="interleaved",
+                activation="softcapped_swiglu",
+                gate_softcap=self.gate_softcap,
+                up_softcap=self.up_softcap,
+                mode=self.moe_mode,
+            )
+
         if hidden_states.shape[0] == 1:
             e_ids = top_k_index[0].tolist()
             e_ws = top_k_weights[0].to(torch.float32)
@@ -514,7 +572,13 @@ def install_multigpu_forward(text_model: nn.Module, layer_devices: list[torch.de
     text_model.forward = multigpu_forward  # type: ignore[method-assign]
 
 
-def load_inkling2_carbon(model_dir: Path, devices: list[torch.device]) -> Inkling2LoopForCausalLM:
+def load_inkling2_carbon(
+    model_dir: Path,
+    devices: list[torch.device],
+    *,
+    moe_backend: str = "fused",
+    moe_mode: str = "auto",
+) -> Inkling2LoopForCausalLM:
     cfg = AutoConfig.from_pretrained(str(model_dir))
     text_cfg = cfg.text_config
     text_cfg._attn_implementation = "eager"
@@ -596,14 +660,18 @@ def load_inkling2_carbon(model_dir: Path, devices: list[torch.device]) -> Inklin
                     f.get_tensor(f"{prefix}.w2_weight_amax").float()
                     / f.get_tensor(f"{prefix}.w2_weight_outer_scale_denominator").float()
                 ).to(dev)
-                layer.mlp.experts = CarbonNVFP4Experts(text_cfg, w13, s13, f13, w2, s2, f2)
+                layer.mlp.experts = CarbonNVFP4Experts(
+                    text_cfg, w13, s13, f13, w2, s2, f2, moe_backend=moe_backend, moe_mode=moe_mode
+                )
                 n_nvfp4 += 1
             else:
                 w13 = f.get_tensor(f"{prefix}.w13_weight").to(dev)
                 s13 = f.get_tensor(f"{prefix}.w13_weight_scale").to(dev)
                 w2 = f.get_tensor(f"{prefix}.w2_weight").to(dev)
                 s2 = f.get_tensor(f"{prefix}.w2_weight_scale").to(dev)
-                layer.mlp.experts = CarbonMXFP8Experts(text_cfg, w13, s13, w2, s2)
+                layer.mlp.experts = CarbonMXFP8Experts(
+                    text_cfg, w13, s13, w2, s2, moe_backend=moe_backend, moe_mode=moe_mode
+                )
                 n_mxfp8 += 1
 
     # 4. Prepack all BF16 nn.Linear layers (attention, controllers, lm_head) onto HMMA.1688.F32
@@ -613,12 +681,54 @@ def load_inkling2_carbon(model_dir: Path, devices: list[torch.device]) -> Inklin
     gc.collect()
     for d in devices:
         torch.cuda.empty_cache()
+    ex0 = model.model.layers[0].mlp.experts
     print(
         f"[Inkling-2-Mini loaded] non_expert={len(loaded_keys)} nvfp4_layers={n_nvfp4} "
-        f"mxfp8_layers={n_mxfp8} bf16_tc_linears={n_bf16_lin}",
+        f"mxfp8_layers={n_mxfp8} bf16_tc_linears={n_bf16_lin} moe_backend={moe_backend} "
+        f"moe_mode={moe_mode} softcap=({ex0.gate_softcap},{ex0.up_softcap})",
         flush=True,
     )
     return model
+
+
+@torch.inference_mode()
+def verify_real_moe_parity(model: Inkling2LoopForCausalLM) -> dict[str, dict[str, float]]:
+    """Verify Pass #4 fused grouped MoE against legacy per-expert loop on real checkpoint layers."""
+    report: dict[str, dict[str, float]] = {}
+    targets: list[tuple[str, nn.Module]] = []
+    for idx, layer in enumerate(model.model.layers):
+        exp = layer.mlp.experts
+        if isinstance(exp, CarbonNVFP4Experts) and not any(k.startswith("nvfp4") for k, _ in targets):
+            targets.append((f"nvfp4_layer{idx}", exp))
+        elif isinstance(exp, CarbonMXFP8Experts) and not any(k.startswith("mxfp8") for k, _ in targets):
+            targets.append((f"mxfp8_layer{idx}", exp))
+        if len(targets) >= 2:
+            break
+
+    for name, exp in targets:
+        dev = exp.w13_weight.device
+        k_dim = int(exp.w2_weight.shape[1])
+        prev_backend = exp.moe_backend
+        res: dict[str, float] = {}
+        for m in (1, 16):
+            g = torch.Generator(device=dev).manual_seed(42 + m)
+            x = torch.randn((m, k_dim), device=dev, dtype=torch.bfloat16, generator=g) * 0.5
+            ids = torch.randint(0, exp.num_experts, (m, 8), device=dev, dtype=torch.int64, generator=g)
+            wts = torch.softmax(torch.randn((m, 8), device=dev, dtype=torch.float32, generator=g), dim=-1)
+            exp.moe_backend = "loop"
+            y_ref = exp(x, ids, wts).float()
+            exp.moe_backend = "fused"
+            y_fused = exp(x, ids, wts).float()
+            cos = float(F.cosine_similarity(y_ref.reshape(-1), y_fused.reshape(-1), dim=0).item())
+            rel = float((y_ref - y_fused).norm().item() / max(y_ref.norm().item(), 1e-12))
+            nf = int((~torch.isfinite(y_fused)).sum().item())
+            res[f"m{m}_cos"] = round(cos, 7)
+            res[f"m{m}_rel_frob"] = round(rel, 6)
+            res[f"m{m}_nonfinite"] = nf
+        exp.moe_backend = prev_backend
+        report[name] = res
+        print(f"  [moe_parity {name}] {res}", flush=True)
+    return report
 
 
 def extract_html(text: str) -> str | None:
@@ -677,6 +787,9 @@ def main() -> int:
     parser.add_argument("--prompts", default="all")
     parser.add_argument("--decode-cap", type=int, default=0)
     parser.add_argument("--reasoning-effort", default="low", help="none|minimal|low|medium|high|xhigh")
+    parser.add_argument("--moe-backend", choices=("fused", "loop"), default="fused")
+    parser.add_argument("--moe-mode", default="auto", help="auto|gemv|hmma|imma|decode|prefill")
+    parser.add_argument("--verify-moe-parity", action="store_true")
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -687,8 +800,11 @@ def main() -> int:
 
     t0 = time.perf_counter()
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir))
-    model = load_inkling2_carbon(args.model_dir, devices)
+    model = load_inkling2_carbon(
+        args.model_dir, devices, moe_backend=args.moe_backend, moe_mode=args.moe_mode
+    )
     load_s = time.perf_counter() - t0
+    parity_report = verify_real_moe_parity(model) if args.verify_moe_parity else None
 
     cfg = AutoConfig.from_pretrained(str(args.model_dir))
     eos_ids = {int(cfg.eos_token_id)} if isinstance(cfg.eos_token_id, int) else {int(x) for x in cfg.eos_token_id}
@@ -758,6 +874,9 @@ def main() -> int:
     summary = {
         "model": args.model_dir.name,
         "devices": [str(d) for d in devices],
+        "moe_backend": args.moe_backend,
+        "moe_mode": args.moe_mode,
+        "moe_parity": parity_report,
         "load_s": round(load_s, 2),
         "static_alloc_gib": per_gpu_static,
         "peak_alloc_gib": per_gpu_peak,

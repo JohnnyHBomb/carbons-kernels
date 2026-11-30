@@ -352,4 +352,45 @@ Replaces streamed `w_int8.to(bf16) -> turing_bf16_gemm -> * w_scale + bias` with
 | LLM Decode `M=1..32`, `4096²` / `11008×4096` | `0.368–0.949 ms` | **`0.067–0.149 ms`** | **`4.61×–6.76×`** | — | `64–174 -> 0.1–2.1 MiB` |
 | **Dual-Stream DiT Block Linears (`M=62,076` + `M=4,300` + `AdaLN`)** | **`733.87 ms`** | **`358.12 ms`** | **`2.05×`** | — | **`-3.99 GiB` peak** |
 
-- **Combined Pass #3A + #3B End-to-End Video DiT Step Projection (`estimate` from measured Pass #2 profile + measured Pass #3A/3B deltas):** Applying both `sage_sm75(pv_quant="int8", smooth_v=True)` (`-38.98 s/step` on 50× `S=62,076` calls) and `int8_tc` (`38.80 -> 18.93 s/step`, `-19.87 s/step`) projects cutting a `168.1 s/step` Turing RTX 8000 denoising step down to **`~109 s/step`** (**`~1.54×` end-to-end step speedup**, saving **`~49 min`** across a 50-step video render while reducing peak workspace VRAM by **`~4.4 GiB`**).
+- **Combined Pass #3A + #3B End-to-End Video DiT Step Projection (`estimate` from measured Pass #2 profile + measured Pass #3A/3B deltas):** Applying both `sage_sm75(pv_quant="int8", smooth_v=True)` (`-38.98 s/step` on 50× `S=62,076` calls) and `int8_tc` (`38.80 -> 18.93 s/step`, `-19.87 s/step`) projects cutting a `168.1 s/step` Turing RTX 8000 denoising step down to **`~109 s/step`** (**`~1.54×` end-to-end step speedup**, saving **`~49 min`** across a 50-step video render while reducing peak workspace VRAM by **`~4.4 GiB`**). *(Live 50-step RTX 8000 validation subsequently measured **`92.9 s/step`** / **`5,376 s` (`1 h 29 m 36 s`)** at `20.8 GB` peak VRAM, beating an Ampere RTX 3090 baseline at `7,214 s` by **`1.34×`**.)*
+
+---
+
+## 10. Hill-Climbing Pass #4A & #4B — Zero-CPU-Sync Top-K Grouped MoE & Native OCP `MXFP8` (200 W NVIDIA TITAN RTX, `SM 7.5`)
+
+Running modern sparse MoE checkpoints (`Inkling-2-Mini` 26.4B looped NVFP4+MXFP8 MoE, `Qwen3-30B-A3B` Block-128 FP8 MoE, 128-expert OCP MXFP4 MoE) via per-expert Python loops (`F.one_hot`, `nonzero().tolist()`, `torch.where()`, and `8–128` separate kernel launches per layer) stalls Turing on CPU-GPU synchronization and kernel launch overhead. Pass #4 eliminates all host syncs (`torch.cuda.set_sync_debug_mode("error")` clean) with two-regime GPU-native Top-K Grouped MoE kernels and zero-dequant `MXFP8` GEMM — verified with **`STL=0, LDL=0, STACK=0, LOCAL=0`** across `127` kernels in `mxfp4_tc` (`15/15` test suites) and `98` kernels in `fp8_tc` (`15/15` test suites).
+
+### 10.1 Pass #4A — Zero-Sync Grouped NVFP4 & MXFP4 MoE (`mxfp4_tc`, `benchmarks/bench_pass4_moefp4.py`, `n=25` ABBA) — `measured`
+
+Two-regime dispatch (`mode="auto"`): `M <= 16` runs slot-parallel decode GEMV (`CHUNK_K=4096` exact-$2^E$ `half2` cache, 4-way unrolled `LDG.E.128`, `PRMT+HFMA2`, deterministic L2 partial reduction — `0` atomics, `0` `memset`); `M > 16` runs pure-GPU histogram + tile scheduler + grouped `BK=64` full-sector `HMMA.1688.F32` (or optional 2×-rate `mode="imma"` for `M >= 32` prefill), with fused `swiglu`, `softcapped_swiglu` (`Inkling-2-Mini`), and `clamped_swiglu` (`OCP MXFP4`).
+
+| Workload | `M` | Active `E` | Eager Loop (ms) | `auto` (ms) | `imma` (ms) | `auto` Speedup (`best`) | Eff. GDDR6 (`GB/s`) | `cos` (`auto` / `imma`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Inkling-2-Mini` NVFP4 (`E=128, k=8, 2304×1152`) | `1` | `8` | `1.8460` | **`0.1173`** | `0.1969` | **`15.74×`** | `305.6` | `0.9999985` / `0.999957` |
+| `Inkling-2-Mini` NVFP4 | `4` | `26` | `9.7710` | **`0.3172`** | `0.5325` | **`30.81×`** | **`367.3`** | `0.9999984` / `0.999951` |
+| `Inkling-2-Mini` NVFP4 | `16` | `83` | `30.0786` | **`1.0925`** | `1.6220` | **`27.53×`** | `340.4` | `0.9999984` / `0.999951` |
+| `Inkling-2-Mini` NVFP4 | `64` | `126` | `46.0430` | **`2.4464`** | `2.4619` | **`18.82×`** | `230.9` | `0.9999973` / `0.999951` |
+| `Inkling-2-Mini` NVFP4 | `512` | `128` | `47.4221` | **`4.7888`** | **`3.9420`** | **`9.90×` (`12.03×`)** | `120.7` | `0.9999973` / `0.999952` |
+| `128-Expert MXFP4` (`E=128, k=4, 2880×2880`) | `1` | `4` | `0.9515` | **`0.1674`** | `0.3154` | **`5.69×`** | `316.0` | `0.9999984` / `0.999943` |
+| `128-Expert MXFP4` | `4` | `15` | `5.4408` | **`0.5128`** | `1.0056` | **`10.61×`** | **`386.8`** | `0.9999984` / `0.999946` |
+| `128-Expert MXFP4` | `16` | `52` | `18.5557` | **`1.8309`** | `3.3055` | **`10.13×`** | `375.5` | `0.9999984` / `0.999947` |
+| `128-Expert MXFP4` | `512` | `128` | `46.2458` | **`10.3055`** | **`9.7726`** | **`4.49×` (`4.73×`)** | `164.8` | `0.9999979` / `0.999946` |
+| `Wide NVFP4` (`E=128, k=8, 4096×1536`) | `1` / `8` | `8` / `49` | `1.3324` / `14.5838` | **`0.2079` / `1.2301`** | `0.4239` / `2.1231` | **`6.41×` / `11.86×`** | **`408.6` / `423.0`** | `0.9999984` / `0.999949` |
+
+### 10.2 Pass #4B — Native OCP `MXFP8` GEMM & Zero-Sync Grouped `MXFP8` / Block-128 `FP8` MoE (`fp8_tc`, `benchmarks/bench_pass4_moefp8.py`, `n=25` ABBA) — `measured`
+
+Zero-dequant branchless OCP MX v1.0 `UE8M0` scale decode (`0 -> 2^-127`, `1..254 -> 2^(s-127)`, `255 -> qNaN`) with 8-lane (`128 B`) coalesced decode sub-warps, 8-warp parallel-slot deterministic `w2` reduction (`M <= 8`), and 2-CTA/SM (`<= 128` regs) grouped `HMMA.1688.F32` prefill (`M > 8`, coalesced 16-byte `UE8M0` scale cache):
+
+| Workload | `M` | Active `E` | Eager Baseline (ms) | Fused (ms) | Speedup | Eff. GDDR6 (`GB/s`) | Temp VRAM Eager / Fused (`MiB`) | `cos` vs FP32 |
+|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `turing_mxfp8_gemm` (`4096×4096`) | `1` / `4` / `16` | — | `0.728` / `0.729` / `0.730` | **`0.053` / `0.079` / `0.083`** | **`13.66×` / `9.19×` / `8.75×`** | `329.0` (`M=1`) | `164.0` / **`0.06–1.1`** | `0.9999987` |
+| `Inkling-2-Mini MXFP8` (`E=128, k=8, 2304×1152`) | `1` | `8` | `3.2093` | **`0.1597`** | **`20.09×`** | **`411.3`** | `67.1` / **`0.05`** | `0.9999986` |
+| `Inkling-2-Mini MXFP8` | `4` | `28` | `15.9297` | **`0.5266`** | **`30.25×`** | **`436.7`** | `67.2` / **`0.19`** | `0.9999987` |
+| `Inkling-2-Mini MXFP8` | `64` / `512` | `128` | `72.264` / `76.422` | **`3.682` / `4.169`** | **`19.63×` / `18.33×`** | `285.7` / `253.2` | `68.3–76.7` / **`4.5–31.6`** | `0.9999987` |
+| `Qwen3-30B-A3B Block-128` (`E=128, k=8, 2048×768`)* | `1` / `4` | `8` / `30` | `1.2274` / `8.6426` | **`0.1105` / `0.3150`** | **`11.10×` / `27.44×`** | `341.7` / **`449.6`** | `0.08–0.25` / **`0.04–0.14`** | `0.9999987` |
+| `Qwen3-30B-A3B Block-128`* | `64` / `512` | `125` / `128` | `36.043` / `36.462` | **`1.582` / `2.183`** | **`22.78×` / `16.70×`** | `373.2` / `278.7` | `1.56–11.8` / `3.2–26.3` | `0.9999986` |
+| `Wide Block-128` (`E=128, k=8, 4096×1536`)* | `1` / `4` | `8` / `32` | `1.2307` / `9.2631` | **`0.3215` / `1.1124`** | **`3.83×` / `8.33×`** | **`469.8` / `543.2`** | `0.12–0.21` / **`0.07–0.28`** | `0.9999987` |
+
+*\*`Qwen3-30B-A3B` and `Wide Block-128` eager baselines already invoke `turing_fp8_block128_gemm` per active expert rather than materializing FP16 weights; `3.83×–27.44×` therefore measures pure zero-sync grouped fusion + occupancy/L1 scheduling gains.*
+
+- **Combined Pass #4A + #4B Projected 48-Pass `Inkling-2-Mini` MoE Decode (`estimate` from `measured` single-layer `M=1` medians):** Cuts 40 NVFP4 passes (`73.84 -> 4.69 ms`) + 8 MXFP8 passes (`25.67 -> 1.28 ms`) from **`~99.5 ms/tok` down to `~6.0 ms/tok`** (**`~16.6×` MoE decode speedup**).
