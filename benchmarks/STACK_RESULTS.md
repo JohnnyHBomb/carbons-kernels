@@ -394,3 +394,26 @@ Zero-dequant branchless OCP MX v1.0 `UE8M0` scale decode (`0 -> 2^-127`, `1..254
 *\*`Qwen3-30B-A3B` and `Wide Block-128` eager baselines already invoke `turing_fp8_block128_gemm` per active expert rather than materializing FP16 weights; `3.83×–27.44×` therefore measures pure zero-sync grouped fusion + occupancy/L1 scheduling gains.*
 
 - **Combined Pass #4A + #4B Projected 48-Pass `Inkling-2-Mini` MoE Decode (`estimate` from `measured` single-layer `M=1` medians):** Cuts 40 NVFP4 passes (`73.84 -> 4.69 ms`) + 8 MXFP8 passes (`25.67 -> 1.28 ms`) from **`~99.5 ms/tok` down to `~6.0 ms/tok`** (**`~16.6×` MoE decode speedup**).
+
+### 10.3 Live End-to-End `Inkling-2-Mini` (26.4B Looped NVFP4+MXFP8 MoE) Dual Tesla T10 Validation — `measured`
+
+Wired `turing_nvfp4_moe` (20 NVFP4 layers, 44 passes/token) and `turing_mxfp8_moe` (4 MXFP8 layers, 4 passes/token) into `benchmarks/bench_inkling2_turing.py` across 2× 150 W NVIDIA Tesla T10 GPUs (`8.82 GiB` static VRAM per GPU, looped core pinned on `cuda:0` with `0` inter-GPU hops during looping, `load_s = 3.44 s`, `29–32 °C`, `38–41 W`):
+
+- **Real-Checkpoint Parity (`fused` vs legacy per-expert `loop`, exact `Inkling2LoopSoftcappedSwiGLU` raw-gate sigmoid):**
+  - `nvfp4_layer0`: `M=1` **`cos = 0.9999933`** (`rel_frob = 3.65e-3`, `0` non-finite), `M=16` **`cos = 0.9999930`** (`0` non-finite).
+  - `mxfp8_layer20`: `M=1` **`cos = 0.9999923`** (`rel_frob = 3.95e-3`, `0` non-finite), `M=16` **`cos = 0.9999930`** (`0` non-finite).
+- **Paired End-to-End Speedup (`letter_count`, exact answer `17`, eager PyTorch):**
+  - **TTFT (`49` prompt tokens):** `2,239.1 ms` (`loop`) $\to$ **`474.9 ms`** (`fused`, **`4.72×` faster**; `spinning_hexagon` `63` prompt tokens = **`339.9 ms`**).
+  - **End-to-End Eager Decode:** `2.59 tok/s` (`loop`) $\to$ **`3.87–3.92 tok/s`** (`fused`, **`1.49×–1.51×` wall-clock speedup**).
+- **Live Stage-by-Stage Decode Profile (`266.6 ms/tok` uninstrumented / `284.4 ms/tok` sync-instrumented, `10` decode steps):**
+
+| Stage (48 Effective Passes / Token) | Calls / Token | Measured Time (`ms/tok`) | Share of Total | Takeaway |
+|---|---:|---:|---:|---|
+| **`nvfp4_moe` (Pass #4A `turing_nvfp4_moe`)** | `44` | **`9.79 ms`** (`0.22 ms/call`) | **`3.4%`** | **No longer a bottleneck** |
+| **`mxfp8_moe` (Pass #4B `turing_mxfp8_moe`)** | `4` | **`1.14 ms`** (`0.29 ms/call`) | **`0.4%`** | **No longer a bottleneck** |
+| `lm_head` (`bf16_tc` prepacked) | `1` | `3.03 ms` | `1.1%` | Fast (`HMMA.1688.F32`) |
+| `sconv` (`post_attn` + `post_mlp` PyTorch `causal_conv1d_update` fallback) | `96` | `24.83 ms` | `8.7%` | Python/PyTorch fallback |
+| `self_attn` (eager Python attention + `k/v` `sconv` + `bf16_tc` Python dispatch) | `48` | `112.49 ms` | `39.6%` | Launch/Python overhead |
+| `other_glue` (router, RMSNorm, AttnRes, loop controllers in eager Python) | — | `133.12 ms` | `46.8%` | Launch/Python overhead |
+
+**Key Insight (`measured`):** Pass #4A + #4B collapse **all 48 MoE passes combined** down to **`10.93 ms/tok`** (`3.8%` of decode time — a `~91 tok/s` MoE-only ceiling on Tesla T10). With both 150 W GPUs sitting at `38–41 W` (`26%` TDP, `29–32 °C`), **`96.2%`** of remaining eager latency is Python dispatch and uncaptured eager glue — making CUDA Graphs / C++ decode engine integration (plus native `causal_conv1d_update` + `SageKVCache`) the clear next lever for end-to-end Turing MoE serving.
