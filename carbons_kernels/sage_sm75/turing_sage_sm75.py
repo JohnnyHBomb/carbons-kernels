@@ -394,6 +394,127 @@ def turing_sage_attention_kvcache(
     )
 
 
+def pack_sparge_block_mask(bool_mask: torch.Tensor) -> torch.Tensor:
+    """Pack a 4D boolean `[B, H_q, num_q_blocks, num_k_tiles]` mask into bitpacked `int32` words.
+
+    Returns `[B, H_q, num_q_blocks, ceil(num_k_tiles / 32)]` contiguous `torch.int32` where bit
+    `(kt & 31)` of word `kt >> 5` is 1 iff 64-token KV tile `kt` is active for query block `qb`.
+    """
+    if bool_mask.ndim != 4:
+        raise ValueError(f"Expected 4D [B, H_q, N_qb, N_kb] bool_mask, got {tuple(bool_mask.shape)}")
+    b, h_q, n_qb, n_kb = bool_mask.shape
+    num_k_words = (n_kb + 31) // 32
+    pad_k = num_k_words * 32 - n_kb
+    m = bool_mask.to(dtype=torch.bool)
+    if pad_k > 0:
+        m = torch.nn.functional.pad(m, (0, pad_k), value=False)
+    m = m.reshape(b, h_q, n_qb, num_k_words, 32)
+    shifts = torch.arange(32, device=m.device, dtype=torch.int64)
+    packed_i64 = (m.to(torch.int64) << shifts).sum(dim=-1)
+    return packed_i64.to(torch.int32).contiguous()
+
+
+def _mean_pool_blocks64(x: torch.Tensor) -> torch.Tensor:
+    """Mean-pool `[B, H, S, D]` along S into 64-token blocks `[B, H, ceil(S/64), D]` in FP16."""
+    b, h, s, d = x.shape
+    n_blk = (s + 63) // 64
+    pad = n_blk * 64 - s
+    if pad > 0:
+        x_pad = torch.nn.functional.pad(x, (0, 0, 0, pad), value=0.0)
+        pooled = x_pad.reshape(b, h, n_blk, 64, d).float().sum(dim=3)
+        counts = torch.full((n_blk,), 64.0, device=x.device, dtype=torch.float32)
+        counts[-1] = float(64 - pad)
+        pooled = pooled / counts.view(1, 1, n_blk, 1)
+        return pooled.to(torch.float16)
+    return x.reshape(b, h, n_blk, 64, d).float().mean(dim=3).to(torch.float16)
+
+
+@torch.no_grad()
+def build_sparge_block_mask(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    *,
+    keep_ratio: float = 0.30,
+    sm_scale: float | None = None,
+    is_causal: bool = False,
+    local_window_blocks: int = 4,
+    always_dense_k_blocks: torch.Tensor | None = None,
+    always_dense_q_blocks: torch.Tensor | None = None,
+    q_chunk_blocks: int = 256,
+) -> torch.Tensor:
+    """Build a bitpacked 64x64 SpargeAttn block mask `[B, H_q, N_qb, ceil(N_kb / 32)]` on GPU.
+
+    Uses chunked 64-token mean-pooled `Q_pool @ K_pool^T` scoring (4096x fewer FLOPs than full
+    attention, bounded scratch VRAM) to select the top-`keep_ratio` KV blocks per query block,
+    unioned with mandatory dense local windows and protected conditioning/audio/text blocks.
+    """
+    if q.ndim != 4 or k.ndim != 4:
+        raise ValueError(f"Expected 4D [B, H, S, D] tensors, got {tuple(q.shape)}, {tuple(k.shape)}")
+    if not (0.0 < keep_ratio <= 1.0):
+        raise ValueError(f"keep_ratio must be in (0, 1], got {keep_ratio}")
+
+    b, h_q, s_q, d = q.shape
+    _, h_kv, s_kv, _ = k.shape
+    n_qb = (s_q + 63) // 64
+    n_kb = (s_kv + 63) // 64
+    num_k_words = (n_kb + 31) // 32
+    dev = q.device
+
+    q_pool = _mean_pool_blocks64(q)
+    k_pool = _mean_pool_blocks64(k)
+    if h_q != h_kv:
+        k_pool = k_pool.repeat_interleave(h_q // h_kv, dim=1)
+    k_pool_t = k_pool.transpose(-1, -2).contiguous()  # [B, H_q, D, N_kb]
+
+    scale = float(sm_scale) if sm_scale is not None else (1.0 / math.sqrt(d))
+    k_keep = max(1, min(n_kb, int(math.ceil(n_kb * keep_ratio))))
+
+    dense_k = None
+    if always_dense_k_blocks is not None:
+        dense_k = always_dense_k_blocks.to(device=dev, dtype=torch.bool).reshape(1, 1, 1, n_kb)
+    dense_q = None
+    if always_dense_q_blocks is not None:
+        dense_q = always_dense_q_blocks.to(device=dev, dtype=torch.bool).reshape(1, 1, n_qb, 1)
+
+    shifts = torch.arange(32, device=dev, dtype=torch.int64)
+    k_idx = torch.arange(n_kb, device=dev, dtype=torch.int32).view(1, 1, 1, n_kb)
+    out_mask = torch.empty((b, h_q, n_qb, num_k_words), device=dev, dtype=torch.int32)
+    pad_k = num_k_words * 32 - n_kb
+
+    for q0 in range(0, n_qb, q_chunk_blocks):
+        q1 = min(n_qb, q0 + q_chunk_blocks)
+        chunk_len = q1 - q0
+        scores = torch.matmul(q_pool[:, :, q0:q1, :], k_pool_t).float() * scale  # [B, H_q, chunk, N_kb]
+
+        q_idx = torch.arange(q0, q1, device=dev, dtype=torch.int32).view(1, 1, chunk_len, 1)
+        if is_causal:
+            scores.masked_fill_(k_idx > q_idx, float("-inf"))
+
+        if k_keep >= n_kb:
+            active = torch.ones((b, h_q, chunk_len, n_kb), device=dev, dtype=torch.bool)
+        else:
+            top_idx = torch.topk(scores, k_keep, dim=-1, sorted=False).indices
+            active = torch.zeros((b, h_q, chunk_len, n_kb), device=dev, dtype=torch.bool)
+            active.scatter_(-1, top_idx, True)
+
+        if local_window_blocks >= 0:
+            local = (q_idx - k_idx).abs() <= local_window_blocks
+            active |= local
+        if dense_k is not None:
+            active |= dense_k
+        if dense_q is not None:
+            active |= dense_q[:, :, q0:q1, :]
+        if is_causal:
+            active &= (k_idx <= q_idx)
+
+        if pad_k > 0:
+            active = torch.nn.functional.pad(active, (0, pad_k), value=False)
+        active = active.reshape(b, h_q, chunk_len, num_k_words, 32)
+        out_mask[:, :, q0:q1, :] = (active.to(torch.int64) << shifts).sum(dim=-1).to(torch.int32)
+
+    return out_mask
+
+
 def turing_sage_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -404,6 +525,7 @@ def turing_sage_attention(
     out_dtype: OutDtypeArg = None,
     pv_quant: PVQuantArg = "fp16",
     smooth_v: bool = True,
+    block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """SM 7.5 (Turing) SageAttention-1/2 forward pass (`IMMA.8816.S8.S8` Q@K^T + FP16 HMMA or INT8 IMMA P@V).
 
@@ -420,6 +542,8 @@ def turing_sage_attention(
                   (SageAttention-2 `IMMA.8816.S8.S8` P@V with per-row local-max P scaling).
         smooth_v: When `pv_quant != 'fp16'`, subtract per-KV-head channel mean `V - mean_s(V)` before
                   INT8 quantization and add `mean_s(V)` back at the epilogue (exact shift invariance).
+        block_mask: Optional bitpacked `int32` 64x64 SpargeAttn block mask
+                    `[B, H_q, ceil(S_q/64), ceil(ceil(S_kv/64)/32)]` (requires `pv_quant='int8'`).
 
     Returns:
         Attention output tensor [B, H_q, S_q, D] in the requested `out_dtype`.
@@ -446,4 +570,5 @@ def turing_sage_attention(
         out_code,
         pv_code,
         bool(smooth_v),
+        block_mask,
     )
