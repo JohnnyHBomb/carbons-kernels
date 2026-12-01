@@ -1751,7 +1751,45 @@ __device__ __forceinline__ uint32_t quant_p_u8_elem(float s_shifted) {
     return static_cast<uint32_t>(max(0, min(127, q)));
 }
 
-template <int D, bool CAUSAL, bool SMOOTH_V, bool PER_ROW_P = true>
+__device__ __forceinline__ int sparge_first_active_kt(
+    const uint32_t* __restrict__ mask_row,
+    int num_kv_tiles,
+    int num_k_words) {
+    for (int w = 0; w < num_k_words; ++w) {
+        const uint32_t bits = __ldg(mask_row + w);
+        if (bits != 0u) {
+            const int kt = (w << 5) + (__ffs(static_cast<int>(bits)) - 1);
+            return (kt < num_kv_tiles) ? kt : -1;
+        }
+    }
+    return -1;
+}
+
+__device__ __forceinline__ int sparge_next_active_kt(
+    const uint32_t* __restrict__ mask_row,
+    int cur_kt,
+    int num_kv_tiles,
+    int num_k_words) {
+    const int next = cur_kt + 1;
+    if (next >= num_kv_tiles) return -1;
+    int w = next >> 5;
+    const int bit = next & 31;
+    uint32_t bits = __ldg(mask_row + w) & (~0u << bit);
+    if (bits != 0u) {
+        const int kt = (w << 5) + (__ffs(static_cast<int>(bits)) - 1);
+        return (kt < num_kv_tiles) ? kt : -1;
+    }
+    for (++w; w < num_k_words; ++w) {
+        bits = __ldg(mask_row + w);
+        if (bits != 0u) {
+            const int kt = (w << 5) + (__ffs(static_cast<int>(bits)) - 1);
+            return (kt < num_kv_tiles) ? kt : -1;
+        }
+    }
+    return -1;
+}
+
+template <int D, bool CAUSAL, bool SMOOTH_V, bool PER_ROW_P = true, bool SPARSE = false>
 __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_pv_kernel(
     const int8_t* __restrict__ Q_int8,
     const float* __restrict__ scale_Q,
@@ -1766,7 +1804,9 @@ __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_p
     int H_q, int H_kv, int gqa_ratio,
     int S_q, int S_kv, int S_q_pad64, int S_kv_pad64,
     int num_q_blocks, int group_q,
-    float sm_scale_log2e) {
+    float sm_scale_log2e,
+    const uint32_t* __restrict__ block_mask_bits = nullptr,
+    int num_k_words = 0) {
 
     constexpr int Br = 64;
     constexpr int Bc = 64;
@@ -1870,13 +1910,38 @@ __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_p
 
     const int num_kv_tiles = (max_valid_k + Bc) / Bc;
 
+    const uint32_t* mask_row = nullptr;
+    if constexpr (SPARSE) {
+        const int64_t bh_q_mask = static_cast<int64_t>(b) * H_q + h_q;
+        mask_row = block_mask_bits + (bh_q_mask * num_q_blocks + q_block) * num_k_words;
+    }
+
     // 2. Prime first K_int8 and V_int8_T tile into dual swizzled shared memory buffers
     // For non-causal long sequences (num_kv_tiles > 256, > 6 MiB L2), alternate KV sweep direction
     // across 144-CTA waves (Boustrophedon / snake order) so wave N+1 starts on the tail tiles left hot in L2 by wave N!
-    const bool rev_kv = (!CAUSAL) && (num_kv_tiles > 256) && ((((q_block * gqa_ratio) + (h_q % gqa_ratio)) / 144) & 1);
-    const int first_kt = rev_kv ? (num_kv_tiles - 1) : 0;
+    const bool rev_kv = (!SPARSE) && (!CAUSAL) && (num_kv_tiles > 256) && ((((q_block * gqa_ratio) + (h_q % gqa_ratio)) / 144) & 1);
+    int cur_kt = 0;
+    if constexpr (SPARSE) {
+        cur_kt = sparge_first_active_kt(mask_row, num_kv_tiles, num_k_words);
+        if (cur_kt < 0) {
+            const int64_t o_head_off = (static_cast<int64_t>(b) * H_q + h_q) * S_q * D;
+            #pragma unroll
+            for (int nd = 0; nd < D_TILES; ++nd) {
+                const int out_c0 = nd * 8 + tid_in_grp * 2;
+                if (gq0 < S_q) {
+                    store_attn_out_pair(O, out_t, o_head_off + static_cast<int64_t>(gq0) * D + out_c0, 0.0f, 0.0f);
+                }
+                if (gq1 < S_q) {
+                    store_attn_out_pair(O, out_t, o_head_off + static_cast<int64_t>(gq1) * D + out_c0, 0.0f, 0.0f);
+                }
+            }
+            return;
+        }
+    } else {
+        cur_kt = rev_kv ? (num_kv_tiles - 1) : 0;
+    }
     {
-        const int first_kv_start = first_kt * Bc;
+        const int first_kv_start = cur_kt * Bc;
         #pragma unroll
         for (int p = 0; p < S8_PASSES; ++p) {
             const int r = p * S8_ROWS_PER_PASS + s8_row_in_pass;
@@ -1884,7 +1949,7 @@ __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_p
                 k_head_s8 + static_cast<int64_t>(first_kv_start + r) * D + s8_col_bytes));
             *reinterpret_cast<uint4*>(smem_k_b16 + swiz_b16_offset<D_B16>(r, s8_col_b16)) = kv0;
         }
-        const int8_t* v_tile0 = v_head_s8 + static_cast<int64_t>(first_kt) * (D * Bc);
+        const int8_t* v_tile0 = v_head_s8 + static_cast<int64_t>(cur_kt) * (D * Bc);
         #pragma unroll
         for (int p = 0; p < V_PASSES; ++p) {
             const int d_r = p * V_ROWS_PER_PASS + v_row_in_pass;
@@ -1909,8 +1974,9 @@ __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_p
         o_acc[nd][3] = 0.0f;
     }
 
-    for (int kt_step = 0; kt_step < num_kv_tiles; ++kt_step) {
-        const int kt = rev_kv ? (num_kv_tiles - 1 - kt_step) : kt_step;
+    int kt_step = 0;
+    while (true) {
+        const int kt = SPARSE ? cur_kt : (rev_kv ? (num_kv_tiles - 1 - kt_step) : kt_step);
         const int kv_start = kt * Bc;
 
         // Phase A: Q_int8 @ K_int8^T on 2x-rate IMMA.8816.S8.S8 + Online Softmax + P_int8 Pack
@@ -2063,8 +2129,15 @@ __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_p
         // and stream V[kt+1] at commit to stay strictly <= 128 regs with 0 spills.
         uint4 next_k[S8_PASSES];
         uint4 next_v[(D == 128) ? V_PASSES : 1];
-        const bool has_next_kt = (kt_step + 1 < num_kv_tiles);
-        const int next_kt = rev_kv ? (kt - 1) : (kt + 1);
+        int next_kt = -1;
+        bool has_next_kt = false;
+        if constexpr (SPARSE) {
+            next_kt = sparge_next_active_kt(mask_row, kt, num_kv_tiles, num_k_words);
+            has_next_kt = (next_kt >= 0);
+        } else {
+            has_next_kt = (kt_step + 1 < num_kv_tiles);
+            next_kt = rev_kv ? (kt - 1) : (kt + 1);
+        }
         if (has_next_kt) {
             const int next_kv_start = next_kt * Bc;
             #pragma unroll
@@ -2143,6 +2216,13 @@ __global__ __launch_bounds__(128, (D == 128) ? 2 : 4) void sm75_sage_attn_imma_p
                 }
             }
             __syncthreads();
+            if constexpr (SPARSE) {
+                cur_kt = next_kt;
+            } else {
+                ++kt_step;
+            }
+        } else {
+            break;
         }
     }
 
@@ -3511,7 +3591,8 @@ torch::Tensor sm75_sage_attn_fwd(
     bool smooth_k,
     int64_t out_dtype_code,
     int64_t pv_quant_code,
-    bool smooth_v) {
+    bool smooth_v,
+    c10::optional<torch::Tensor> block_mask) {
 
     TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "Q, K, V must be CUDA tensors");
     TORCH_CHECK(q.device() == k.device() && q.device() == v.device(), "Q, K, V must reside on the same device");
@@ -3566,13 +3647,37 @@ torch::Tensor sm75_sage_attn_fwd(
         static_cast<int>(H_kv), gqa_ratio, num_q_blocks, static_cast<int>(B), is_causal);
 
     // 2A. Full-IMMA SageAttention-2 path (pv_quant="int8": IMMA.8816.S8.S8 for both Q@K^T and P@V!)
+    const bool use_sparse = block_mask.has_value() && block_mask.value().defined();
+    if (use_sparse) {
+        TORCH_CHECK(pv_quant_code == 1, "block_mask (SpargeAttn) requires pv_quant='int8' (pv_quant_code == 1)");
+    }
     if (pv_quant_code == 1) {
+        const uint32_t* mask_ptr = nullptr;
+        int num_k_words = 0;
+        torch::Tensor mask_contig;
+        if (use_sparse) {
+            mask_contig = block_mask.value().contiguous();
+            const int num_k_tiles = S_kv_pad64 / 64;
+            num_k_words = (num_k_tiles + 31) / 32;
+            TORCH_CHECK(mask_contig.is_cuda() && mask_contig.device() == q.device(),
+                        "block_mask must reside on the same CUDA device as Q");
+            TORCH_CHECK(mask_contig.scalar_type() == at::kInt || mask_contig.scalar_type() == at::kUInt32,
+                        "block_mask must have dtype int32 or uint32");
+            TORCH_CHECK(mask_contig.dim() == 4 &&
+                        mask_contig.size(0) == B &&
+                        mask_contig.size(1) == H_q &&
+                        mask_contig.size(2) == num_q_blocks &&
+                        mask_contig.size(3) == num_k_words,
+                        "block_mask shape mismatch; expected [B, H_q, ceil(S_q/64), ceil(ceil(S_kv/64)/32)]");
+            mask_ptr = reinterpret_cast<const uint32_t*>(mask_contig.data_ptr());
+        }
+
         auto [v_int8_t, scale_v_tile, scale_v_chan, mean_v] = quant_v_int8_impl(v, smooth_v, stream);
         auto out = torch::empty({B, H_q, S_q, D}, q.options().dtype(out_st));
         const float* mean_v_ptr = smooth_v ? mean_v.data_ptr<float>() : nullptr;
 
-        #define LAUNCH_SAGE_IMMA_PV(HD, CAUSAL_VAL, SMV_VAL) \
-            sm75_sage_attn_imma_pv_kernel<HD, CAUSAL_VAL, SMV_VAL, true><<<grid, 128, 0, stream>>>( \
+        #define LAUNCH_SAGE_IMMA_PV(HD, CAUSAL_VAL, SMV_VAL, SPARSE_VAL) \
+            sm75_sage_attn_imma_pv_kernel<HD, CAUSAL_VAL, SMV_VAL, true, SPARSE_VAL><<<grid, 128, 0, stream>>>( \
                 q_int8.data_ptr<int8_t>(), scale_q.data_ptr<float>(), \
                 k_int8.data_ptr<int8_t>(), scale_k.data_ptr<float>(), \
                 v_int8_t.data_ptr<int8_t>(), scale_v_tile.data_ptr<float>(), \
@@ -3580,11 +3685,15 @@ torch::Tensor sm75_sage_attn_fwd(
                 out.data_ptr(), out_t, \
                 static_cast<int>(H_q), static_cast<int>(H_kv), gqa_ratio, \
                 static_cast<int>(S_q), static_cast<int>(S_kv), S_q_pad64, S_kv_pad64, \
-                num_q_blocks, group_q, sm_scale_log2e)
+                num_q_blocks, group_q, sm_scale_log2e, mask_ptr, num_k_words)
 
+        auto dispatch_sparse = [&]<int HD, bool CAUSAL_V, bool SMV_V>() {
+            if (use_sparse) { LAUNCH_SAGE_IMMA_PV(HD, CAUSAL_V, SMV_V, true); }
+            else { LAUNCH_SAGE_IMMA_PV(HD, CAUSAL_V, SMV_V, false); }
+        };
         auto dispatch_smv = [&]<int HD, bool CAUSAL_V>() {
-            if (smooth_v) { LAUNCH_SAGE_IMMA_PV(HD, CAUSAL_V, true); }
-            else { LAUNCH_SAGE_IMMA_PV(HD, CAUSAL_V, false); }
+            if (smooth_v) { dispatch_sparse.template operator()<HD, CAUSAL_V, true>(); }
+            else { dispatch_sparse.template operator()<HD, CAUSAL_V, false>(); }
         };
         auto dispatch_causal = [&]<int HD>() {
             if (is_causal) { dispatch_smv.template operator()<HD, true>(); }
@@ -3704,5 +3813,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("smooth_k"),
         py::arg("out_dtype_code"),
         py::arg("pv_quant_code") = 0,
-        py::arg("smooth_v") = true);
+        py::arg("smooth_v") = true,
+        py::arg("block_mask") = py::none());
 }
