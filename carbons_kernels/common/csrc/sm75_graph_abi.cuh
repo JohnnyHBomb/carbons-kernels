@@ -27,13 +27,15 @@ enum class RawDtype : int {
 };
 
 struct alignas(64) DeviceDecodeState {
-    int32_t pos[MAX_GRAPH_BATCH];       // Current token position per batch slot (0-based)
-    int32_t seq_len[MAX_GRAPH_BATCH];   // Valid KV length per batch slot (= pos[b] + 1 in decode)
-    float   lora_scale;                 // 0.0f = stock weights, >0.0f = active LoRA scale
+    int32_t pos[MAX_GRAPH_BATCH];       // Current token position per batch slot (0-based; <0 = paused/idle)
+    int32_t seq_len[MAX_GRAPH_BATCH];   // Valid KV length per batch slot (= pos[b] + 1 in decode; 0 = paused)
+    float   lora_scale;                 // Scalar fallback (0.0f = stock, >0.0f = active LoRA scale)
     int32_t active_lora_id;             // Index into pre-packed VRAM LoRA adapter bank
     int32_t batch_size;                 // Active batch size M (1..MAX_GRAPH_BATCH)
     int32_t slot_offset;                // Base KV slot index for batch lane 0 (default 0)
-    int32_t reserved[10];
+    int32_t per_slot_lora_mode;         // 0 = scalar lora_scale; 1 = per-slot slot_lora_scale[slot]
+    float   slot_lora_scale[4];         // Per-slot LoRA scales for slots 0..3 when per_slot_lora_mode != 0
+    int32_t reserved[5];
 };
 
 struct BumpWorkspace {
