@@ -32,8 +32,12 @@ def compute_parity(actual, ref) -> ParityMetrics:
     if non_finite > 0:
         return ParityMetrics(non_finite=non_finite, rel_frob=float("inf"), max_abs=float("inf"))
     diff = actual_f - ref_f
-    denom = torch.linalg.vector_norm(ref_f).item()
-    rel_frob = (torch.linalg.vector_norm(diff).item() / denom) if denom > 0.0 else 0.0
+    diff_norm = float(torch.linalg.vector_norm(diff).item())
+    denom = float(torch.linalg.vector_norm(ref_f).item())
+    if denom > 0.0:
+        rel_frob = diff_norm / denom
+    else:
+        rel_frob = 0.0 if diff_norm == 0.0 else float("inf")
     max_abs = float(diff.abs().max().item()) if diff.numel() > 0 else 0.0
     return ParityMetrics(non_finite=0, rel_frob=rel_frob, max_abs=max_abs)
 

@@ -325,8 +325,12 @@ def _fp32_sample_cosine(
 
     af = actual[:rows].reshape(-1).double()
     rf = ref.reshape(-1).double()
-    den = float(torch.linalg.vector_norm(af).item() * torch.linalg.vector_norm(rf).item())
-    return float(torch.dot(af, rf).item() / den) if den > 0.0 else 1.0
+    na = float(torch.linalg.vector_norm(af).item())
+    nr = float(torch.linalg.vector_norm(rf).item())
+    den = na * nr
+    if den > 0.0:
+        return float(torch.dot(af, rf).item() / den)
+    return 1.0 if (na == 0.0 and nr == 0.0) else 0.0
 
 
 def _unique_active_moe_bytes(

@@ -167,10 +167,12 @@ def _cosine_sample_fp32(
     if bias is not None:
         r_f = r_f + bias.reshape(-1).float().unsqueeze(0)
     num = float((a_f * r_f).sum(dtype=torch.float64).item())
-    den = float((a_f * a_f).sum(dtype=torch.float64).item() ** 0.5) * float(
-        (r_f * r_f).sum(dtype=torch.float64).item() ** 0.5
-    )
-    return (num / den) if den > 0.0 else 1.0
+    na = float((a_f * a_f).sum(dtype=torch.float64).item() ** 0.5)
+    nr = float((r_f * r_f).sum(dtype=torch.float64).item() ** 0.5)
+    den = na * nr
+    if den > 0.0:
+        return num / den
+    return 1.0 if (na == 0.0 and nr == 0.0) else 0.0
 
 
 def _h3_wrapper_linear(
