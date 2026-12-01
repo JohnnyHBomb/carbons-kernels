@@ -208,13 +208,14 @@ __global__ __launch_bounds__(64) void sm75_paged_sage_kv_append_decode_kernel(
     const int bh = static_cast<int>(blockIdx.x);
     const int b = bh / H_kv;
     const int h_kv = bh % H_kv;
-    const int pos = d_state->pos[b];
+    const int slot = b + d_state->slot_offset;
+    const int pos = d_state->pos[slot];
     if (pos < 0) return;
 
     const int logical_page = pos >> 6;
     const int in_page = pos & 63;
     if (logical_page >= max_pages_per_seq) return;
-    const int phys_page = __ldg(page_table + static_cast<int64_t>(b) * max_pages_per_seq + logical_page);
+    const int phys_page = __ldg(page_table + static_cast<int64_t>(slot) * max_pages_per_seq + logical_page);
     if (phys_page < 0) return;
 
     const int tid = threadIdx.x;
@@ -234,7 +235,7 @@ __global__ __launch_bounds__(64) void sm75_paged_sage_kv_append_decode_kernel(
         float kf[8];
         float k_amax = 0.0f;
         if constexpr (SMOOTH_K) {
-            const float* mkp = mean_K + static_cast<int64_t>(bh) * 64 + col;
+            const float* mkp = mean_K + (static_cast<int64_t>(slot) * H_kv + h_kv) * 64 + col;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float val = bf16_bits_to_f32(k_raw.u[i]) - __ldg(mkp + i);
@@ -592,7 +593,9 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
         return;
     }
 
-    const int S_kv = d_state->seq_len[b];
+    const int slot = b + d_state->slot_offset;
+    const int64_t slot_h_kv = static_cast<int64_t>(slot) * H_kv + h_kv;
+    const int S_kv = d_state->seq_len[slot];
     const int total_kv_tiles = (S_kv > 0) ? ((S_kv + Bc - 1) / Bc) : 0;
 
     // Choose active split count dynamically on GPU (<= max_splits)
@@ -608,7 +611,7 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
     const int kt_start = split_id * tiles_per_split;
     const int kt_end = min(total_kv_tiles, kt_start + tiles_per_split);
 
-    // Split 0 always computes Sink_LSE = sink[h_q] * LOG2E - sm_scale_log2e * dot(q_f32[h_q], mean_k[b, h_kv])
+    // Split 0 always computes Sink_LSE = sink[h_q] * LOG2E - sm_scale_log2e * dot(q_f32[h_q], mean_k[slot, h_kv])
     // even if S_kv == 0, AND quantizes Q inline when kt_start < kt_end.
     const int r_load = tid >> 3;   // 0..15
     const int lane8 = tid & 7;     // 0..7
@@ -627,7 +630,7 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
                 for (int i = 0; i < 8; ++i) {
                     float vf_i = bf16_bits_to_f32(raw.u[i]);
                     if constexpr (SMOOTH_K) {
-                        dot_mk = fmaf(vf_i, __ldg(mean_K + static_cast<int64_t>(bh_kv) * 64 + col + i), dot_mk);
+                        dot_mk = fmaf(vf_i, __ldg(mean_K + slot_h_kv * 64 + col + i), dot_mk);
                     }
                 }
             }
@@ -666,7 +669,7 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
                 vf[i] = val;
                 amax = fmaxf(amax, fabsf(val));
                 if (split_id == 0 && Sink_LSE != nullptr && SMOOTH_K) {
-                    dot_mk = fmaf(val, __ldg(mean_K + static_cast<int64_t>(bh_kv) * 64 + col + i), dot_mk);
+                    dot_mk = fmaf(val, __ldg(mean_K + slot_h_kv * 64 + col + i), dot_mk);
                 }
             }
         }
@@ -715,7 +718,7 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
     const float sq1 = smem_sq[qr1];
     __syncthreads();
 
-    const int32_t* slot_pt = page_table + static_cast<int64_t>(b) * max_pages_per_seq;
+    const int32_t* slot_pt = page_table + static_cast<int64_t>(slot) * max_pages_per_seq;
     const int s8_row_in_pass = tid >> 2;        // 0..31 (4 uint4s per 64B row)
     const int s8_vec_in_row = tid & 3;          // 0..3
     const int s8_col_bytes = s8_vec_in_row * 16;
@@ -1087,14 +1090,15 @@ static __global__ __launch_bounds__(64) void sm75_swa128_append_decode_kernel(
 
     const int bh = static_cast<int>(blockIdx.x);
     const int b = bh / H_kv;
+    const int slot = b + d_state->slot_offset;
     const int h_kv = bh % H_kv;
-    const int pos = d_state->pos[b];
+    const int pos = d_state->pos[slot];
     if (pos < 0) return;
     const int slot128 = pos & 127;
     const int tid = threadIdx.x;
     if (tid < 8) {
         const int col = tid * 8;
-        const int64_t dst_off = ((static_cast<int64_t>(b) * H_kv + h_kv) * 128 + slot128) * 64 + col;
+        const int64_t dst_off = ((static_cast<int64_t>(slot) * H_kv + h_kv) * 128 + slot128) * 64 + col;
         *reinterpret_cast<uint4*>(K_ring + dst_off) = __ldg(reinterpret_cast<const uint4*>(
             K_new + static_cast<int64_t>(b) * stride_kb + static_cast<int64_t>(h_kv) * stride_kh + col));
         *reinterpret_cast<uint4*>(V_ring + dst_off) = __ldg(reinterpret_cast<const uint4*>(
@@ -1128,9 +1132,10 @@ static __global__ __launch_bounds__(128) void sm75_swa128_decode_kernel(
 
     const int bh_q = static_cast<int>(blockIdx.x);
     const int b = bh_q / H_q;
+    const int slot = b + d_state->slot_offset;
     const int h_q = bh_q % H_q;
     const int h_kv = h_q / gqa_ratio;
-    const int pos = d_state->pos[b];
+    const int pos = d_state->pos[slot];
     const int n_valid = (pos >= 0) ? min(pos + 1, 128) : 0;
 
     const int tid = threadIdx.x;
@@ -1141,7 +1146,7 @@ static __global__ __launch_bounds__(128) void sm75_swa128_decode_kernel(
     __syncthreads();
 
     // 128 threads: each thread computes 1 exact FP32 dot product for key index `k_idx = tid` (0..127)!
-    const int64_t kv_base = (static_cast<int64_t>(b) * H_kv + h_kv) * (128 * 64);
+    const int64_t kv_base = (static_cast<int64_t>(slot) * H_kv + h_kv) * (128 * 64);
     float score = -INFINITY;
     if (tid < n_valid) {
         const uint16_t* kp = K_ring + kv_base + tid * 64;

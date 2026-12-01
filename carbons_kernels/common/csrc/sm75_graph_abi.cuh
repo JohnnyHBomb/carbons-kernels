@@ -32,7 +32,8 @@ struct alignas(64) DeviceDecodeState {
     float   lora_scale;                 // 0.0f = stock weights, >0.0f = active LoRA scale
     int32_t active_lora_id;             // Index into pre-packed VRAM LoRA adapter bank
     int32_t batch_size;                 // Active batch size M (1..MAX_GRAPH_BATCH)
-    int32_t reserved[11];
+    int32_t slot_offset;                // Base KV slot index for batch lane 0 (default 0)
+    int32_t reserved[10];
 };
 
 struct BumpWorkspace {
