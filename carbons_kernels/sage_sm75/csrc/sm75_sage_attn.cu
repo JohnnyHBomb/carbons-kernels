@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <tuple>
+#include "sm75_paged_sage_kv.cuh"
 
 namespace {
 
