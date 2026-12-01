@@ -436,7 +436,10 @@ __global__ __launch_bounds__(256) void sm75_paged_sage_kv_populate_pages_kernel(
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int r = p * 32 + r_in_pass;
-        if (r >= r_begin && r < r_end) {
+        const bool active_r = (r >= r_begin && r < r_end);
+        float kf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float kamax = 0.0f;
+        if (active_r) {
             const int s_idx = page_pos0 + r - start_pos;
             RawVec8U16 kr = load_vec8_u16_aligned(
                 K_new + static_cast<int64_t>(s_idx) * stride_ks + static_cast<int64_t>(h_kv) * stride_kh + col);
@@ -444,17 +447,17 @@ __global__ __launch_bounds__(256) void sm75_paged_sage_kv_populate_pages_kernel(
                 V_new + static_cast<int64_t>(s_idx) * stride_vs + static_cast<int64_t>(h_kv) * stride_vh + col);
             local_vmax = max(local_vmax, vec8_bf16_max_abs(v_regs[p]));
 
-            float kf[8];
-            float kamax = 0.0f;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float val = bf16_bits_to_f32(kr.u[i]) - mk[i];
                 kf[i] = val;
                 kamax = fmaxf(kamax, fabsf(val));
             }
-            kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, 4));
-            kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, 2));
-            kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, 1));
+        }
+        kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, 4));
+        kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, 2));
+        kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, 1));
+        if (active_r) {
             float inv_sk = compute_s8_inv_scale(kamax);
             uint2 kp = pack_f32x8_to_s8x8(kf, kamax, inv_sk);
             *reinterpret_cast<uint2*>(K_int8 + (ph_idx * 64 + r) * 64 + col) = kp;
@@ -614,17 +617,18 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
     const int h_q_load = h_kv * gqa_ratio + q_local;
 
     if (kt_start >= kt_end) {
-        if (split_id == 0 && Sink_LSE != nullptr && valid_q) {
-            float vf[8];
-            const int col = lane8 * 8;
-            RawVec8U16 raw = load_vec8_u16_aligned(
-                Q + static_cast<int64_t>(b) * stride_qb + static_cast<int64_t>(h_q_load) * stride_qh + col);
+        if (split_id == 0 && Sink_LSE != nullptr) {
             float dot_mk = 0.0f;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                vf[i] = bf16_bits_to_f32(raw.u[i]);
-                if constexpr (SMOOTH_K) {
-                    dot_mk = fmaf(vf[i], __ldg(mean_K + static_cast<int64_t>(bh_kv) * 64 + col + i), dot_mk);
+            if (valid_q) {
+                const int col = lane8 * 8;
+                RawVec8U16 raw = load_vec8_u16_aligned(
+                    Q + static_cast<int64_t>(b) * stride_qb + static_cast<int64_t>(h_q_load) * stride_qh + col);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float vf_i = bf16_bits_to_f32(raw.u[i]);
+                    if constexpr (SMOOTH_K) {
+                        dot_mk = fmaf(vf_i, __ldg(mean_K + static_cast<int64_t>(bh_kv) * 64 + col + i), dot_mk);
+                    }
                 }
             }
             if constexpr (SMOOTH_K) {
@@ -632,7 +636,7 @@ __global__ __launch_bounds__(128) void sm75_paged_sage_splitkv_decode_kernel(
                 dot_mk += __shfl_xor_sync(0xffffffffu, dot_mk, 2);
                 dot_mk += __shfl_xor_sync(0xffffffffu, dot_mk, 1);
             }
-            if (lane8 == 0) {
+            if (lane8 == 0 && valid_q) {
                 float s_val = (sinks_f32 != nullptr) ? (__ldg(sinks_f32 + h_q_load) * LOG2E_F32) : -INFINITY;
                 if (sinks_f32 != nullptr && SMOOTH_K) {
                     s_val -= sm_scale_log2e * dot_mk;

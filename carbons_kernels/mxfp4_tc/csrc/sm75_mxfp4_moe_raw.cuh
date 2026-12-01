@@ -547,7 +547,7 @@ static __global__ __launch_bounds__(256) void zero_i32_buffer_raw_kernel(
 // ---------------------------------------------------------------------------
 
 template <bool IS_NVFP4, RawDtype ACT_T>
-__global__ __launch_bounds__(128, 4) void sm75_moe_fp4_w13_act_decode_raw_kernel(
+__global__ __launch_bounds__(128, 4) void sm75_moe_fp4_w13_act_decode_kernel(
     const void* __restrict__ X,
     const uint8_t* __restrict__ W13_fp4,
     const uint8_t* __restrict__ S13,
@@ -1038,6 +1038,7 @@ static __global__ __launch_bounds__(512) void moe_build_schedule_smem_raw_kernel
     int32_t* __restrict__ tile_valid_rows,
     int32_t* __restrict__ num_active_tiles,
     int32_t* __restrict__ padded_token,
+    int32_t* __restrict__ padded_dest,
     float* __restrict__ padded_weight,
     int M,
     int top_k,
@@ -1102,6 +1103,9 @@ static __global__ __launch_bounds__(512) void moe_build_schedule_smem_raw_kernel
                     int64_t row_base = static_cast<int64_t>(t) * BM;
                     for (int r = valid; r < BM; ++r) {
                         padded_token[row_base + r] = -1;
+                        if (padded_dest != nullptr) {
+                            padded_dest[row_base + r] = -1;
+                        }
                         padded_weight[row_base + r] = 0.0f;
                     }
                 }
@@ -1118,7 +1122,12 @@ static __global__ __launch_bounds__(512) void moe_build_schedule_smem_raw_kernel
         int64_t e64 = load_topk_id_rt(topk_ids, idx, ids_i64);
         if (e64 >= 0 && e64 < E) {
             int dst = atomicAdd(&smem_base[static_cast<int>(e64)], 1);
-            padded_token[dst] = static_cast<int32_t>(idx / top_k);
+            int32_t tok = static_cast<int32_t>(idx / top_k);
+            padded_token[dst] = tok;
+            if (padded_dest != nullptr) {
+                int32_t slot = static_cast<int32_t>(idx % top_k);
+                padded_dest[dst] = slot * M + tok;
+            }
             padded_weight[dst] = load_topk_weight_rt(topk_weights, idx, wt_type);
         }
     }
@@ -1145,6 +1154,7 @@ static __global__ __launch_bounds__(512) void moe_scan_global_raw_kernel(
     int32_t* __restrict__ tile_valid_rows,
     int32_t* __restrict__ num_active_tiles,
     int32_t* __restrict__ padded_token,
+    int32_t* __restrict__ padded_dest,
     float* __restrict__ padded_weight,
     int E,
     int BM,
@@ -1189,6 +1199,9 @@ static __global__ __launch_bounds__(512) void moe_scan_global_raw_kernel(
                     int64_t row_base = static_cast<int64_t>(t) * BM;
                     for (int r = valid; r < BM; ++r) {
                         padded_token[row_base + r] = -1;
+                        if (padded_dest != nullptr) {
+                            padded_dest[row_base + r] = -1;
+                        }
                         padded_weight[row_base + r] = 0.0f;
                     }
                 }
@@ -1208,8 +1221,10 @@ static __global__ __launch_bounds__(256) void moe_scatter_global_raw_kernel(
     int wt_type,
     int32_t* __restrict__ expert_cursors,
     int32_t* __restrict__ padded_token,
+    int32_t* __restrict__ padded_dest,
     float* __restrict__ padded_weight,
     int64_t P,
+    int M,
     int top_k,
     int E) {
     int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -1217,7 +1232,12 @@ static __global__ __launch_bounds__(256) void moe_scatter_global_raw_kernel(
     int64_t e64 = load_topk_id_rt(topk_ids, idx, ids_i64);
     if (e64 >= 0 && e64 < E) {
         int dst = atomicAdd(&expert_cursors[static_cast<int>(e64)], 1);
-        padded_token[dst] = static_cast<int32_t>(idx / top_k);
+        int32_t tok = static_cast<int32_t>(idx / top_k);
+        padded_token[dst] = tok;
+        if (padded_dest != nullptr) {
+            int32_t slot = static_cast<int32_t>(idx % top_k);
+            padded_dest[dst] = slot * M + tok;
+        }
         padded_weight[dst] = load_topk_weight_rt(topk_weights, idx, wt_type);
     }
 }
@@ -1227,7 +1247,7 @@ static __global__ __launch_bounds__(256) void moe_scatter_global_raw_kernel(
 // ---------------------------------------------------------------------------
 
 template <int BM, bool IS_NVFP4, RawDtype ACT_T, bool IS_W13>
-__global__ __launch_bounds__(128, 2) void sm75_moe_hmma_small_raw_kernel(
+__global__ __launch_bounds__(128, 2) void sm75_moe_hmma_small_kernel(
     const void* __restrict__ A,
     const uint8_t* __restrict__ W_fp4,
     const uint8_t* __restrict__ scale_W,
@@ -1243,6 +1263,7 @@ __global__ __launch_bounds__(128, 2) void sm75_moe_hmma_small_raw_kernel(
     const int32_t* __restrict__ padded_token,
     const float* __restrict__ padded_weight,
     void* __restrict__ Out,
+    bool atomic_out,
     int M_src,
     int N_logical,
     int K,
@@ -1612,15 +1633,25 @@ __global__ __launch_bounds__(128, 2) void sm75_moe_hmma_small_raw_kernel(
                 if (tok0 >= 0) {
                     float wt0 = smem_wt[r0];
                     float* row0 = out_f32 + static_cast<size_t>(tok0) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    } else {
+                        if (out_c0 < N_logical) row0[out_c0] = (acc[mi][ni][0] + b0) * wt0;
+                        if (out_c0 + 1 < N_logical) row0[out_c0 + 1] = (acc[mi][ni][1] + b1) * wt0;
+                    }
                 }
                 int tok1 = smem_tok[r1];
                 if (tok1 >= 0) {
                     float wt1 = smem_wt[r1];
                     float* row1 = out_f32 + static_cast<size_t>(tok1) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    } else {
+                        if (out_c0 < N_logical) row1[out_c0] = (acc[mi][ni][2] + b0) * wt1;
+                        if (out_c0 + 1 < N_logical) row1[out_c0 + 1] = (acc[mi][ni][3] + b1) * wt1;
+                    }
                 }
             }
         }
@@ -1628,7 +1659,7 @@ __global__ __launch_bounds__(128, 2) void sm75_moe_hmma_small_raw_kernel(
 }
 
 template <bool IS_NVFP4, RawDtype ACT_T, bool IS_W13>
-__global__ __launch_bounds__(256, 1) void sm75_moe_hmma_large_raw_kernel(
+__global__ __launch_bounds__(256, 1) void sm75_moe_hmma_large_kernel(
     const void* __restrict__ A,
     const uint8_t* __restrict__ W_fp4,
     const uint8_t* __restrict__ scale_W,
@@ -1644,6 +1675,7 @@ __global__ __launch_bounds__(256, 1) void sm75_moe_hmma_large_raw_kernel(
     const int32_t* __restrict__ padded_token,
     const float* __restrict__ padded_weight,
     void* __restrict__ Out,
+    bool atomic_out,
     int M_src,
     int N_logical,
     int K,
@@ -2019,15 +2051,25 @@ __global__ __launch_bounds__(256, 1) void sm75_moe_hmma_large_raw_kernel(
                 if (tok0 >= 0) {
                     float wt0 = smem_wt[r0];
                     float* row0 = out_f32 + static_cast<size_t>(tok0) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    } else {
+                        if (out_c0 < N_logical) row0[out_c0] = (acc[mi][ni][0] + b0) * wt0;
+                        if (out_c0 + 1 < N_logical) row0[out_c0 + 1] = (acc[mi][ni][1] + b1) * wt0;
+                    }
                 }
                 int tok1 = smem_tok[r1];
                 if (tok1 >= 0) {
                     float wt1 = smem_wt[r1];
                     float* row1 = out_f32 + static_cast<size_t>(tok1) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    } else {
+                        if (out_c0 < N_logical) row1[out_c0] = (acc[mi][ni][2] + b0) * wt1;
+                        if (out_c0 + 1 < N_logical) row1[out_c0 + 1] = (acc[mi][ni][3] + b1) * wt1;
+                    }
                 }
             }
         }
@@ -2096,7 +2138,7 @@ __global__ __launch_bounds__(256) void moe_quantize_rows_s8_raw_kernel(
 }
 
 template <int BM, bool IS_NVFP4, bool IS_W13>
-__global__ __launch_bounds__(128, 4) void sm75_moe_imma_small_raw_kernel(
+__global__ __launch_bounds__(128, 4) void sm75_moe_imma_small_kernel(
     const uint8_t* __restrict__ A_s8,
     const float* __restrict__ scale_A,
     const uint8_t* __restrict__ W_fp4,
@@ -2113,6 +2155,7 @@ __global__ __launch_bounds__(128, 4) void sm75_moe_imma_small_raw_kernel(
     const int32_t* __restrict__ padded_token,
     const float* __restrict__ padded_weight,
     void* __restrict__ Out,
+    bool atomic_out,
     int N_logical,
     int K,
     int K_pad,
@@ -2470,15 +2513,25 @@ __global__ __launch_bounds__(128, 4) void sm75_moe_imma_small_raw_kernel(
                 if (tok0 >= 0) {
                     float wt0 = smem_wt[r0];
                     float* row0 = out_f32 + static_cast<size_t>(tok0) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    } else {
+                        if (out_c0 < N_logical) row0[out_c0] = (acc[mi][ni][0] + b0) * wt0;
+                        if (out_c0 + 1 < N_logical) row0[out_c0 + 1] = (acc[mi][ni][1] + b1) * wt0;
+                    }
                 }
                 int tok1 = smem_tok[r1];
                 if (tok1 >= 0) {
                     float wt1 = smem_wt[r1];
                     float* row1 = out_f32 + static_cast<size_t>(tok1) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    } else {
+                        if (out_c0 < N_logical) row1[out_c0] = (acc[mi][ni][2] + b0) * wt1;
+                        if (out_c0 + 1 < N_logical) row1[out_c0 + 1] = (acc[mi][ni][3] + b1) * wt1;
+                    }
                 }
             }
         }
@@ -2486,7 +2539,7 @@ __global__ __launch_bounds__(128, 4) void sm75_moe_imma_small_raw_kernel(
 }
 
 template <bool IS_NVFP4, bool IS_W13>
-__global__ __launch_bounds__(256, 1) void sm75_moe_imma_large_raw_kernel(
+__global__ __launch_bounds__(256, 1) void sm75_moe_imma_large_kernel(
     const uint8_t* __restrict__ A_s8,
     const float* __restrict__ scale_A,
     const uint8_t* __restrict__ W_fp4,
@@ -2503,6 +2556,7 @@ __global__ __launch_bounds__(256, 1) void sm75_moe_imma_large_raw_kernel(
     const int32_t* __restrict__ padded_token,
     const float* __restrict__ padded_weight,
     void* __restrict__ Out,
+    bool atomic_out,
     int N_logical,
     int K,
     int K_pad,
@@ -2889,15 +2943,25 @@ __global__ __launch_bounds__(256, 1) void sm75_moe_imma_large_raw_kernel(
                 if (tok0 >= 0) {
                     float wt0 = smem_wt[r0];
                     float* row0 = out_f32 + static_cast<size_t>(tok0) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row0 + out_c0, (acc[mi][ni][0] + b0) * wt0);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row0 + out_c0 + 1, (acc[mi][ni][1] + b1) * wt0);
+                    } else {
+                        if (out_c0 < N_logical) row0[out_c0] = (acc[mi][ni][0] + b0) * wt0;
+                        if (out_c0 + 1 < N_logical) row0[out_c0 + 1] = (acc[mi][ni][1] + b1) * wt0;
+                    }
                 }
                 int tok1 = smem_tok[r1];
                 if (tok1 >= 0) {
                     float wt1 = smem_wt[r1];
                     float* row1 = out_f32 + static_cast<size_t>(tok1) * N_logical;
-                    if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
-                    if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    if (atomic_out) {
+                        if (out_c0 < N_logical) atomicAdd(row1 + out_c0, (acc[mi][ni][2] + b0) * wt1);
+                        if (out_c0 + 1 < N_logical) atomicAdd(row1 + out_c0 + 1, (acc[mi][ni][3] + b1) * wt1);
+                    } else {
+                        if (out_c0 < N_logical) row1[out_c0] = (acc[mi][ni][2] + b0) * wt1;
+                        if (out_c0 + 1 < N_logical) row1[out_c0 + 1] = (acc[mi][ni][3] + b1) * wt1;
+                    }
                 }
             }
         }
@@ -2907,6 +2971,13 @@ __global__ __launch_bounds__(256, 1) void sm75_moe_imma_large_raw_kernel(
 // ---------------------------------------------------------------------------
 // Workspace Sizing & ATen-Free Graph-Safe Launcher
 // ---------------------------------------------------------------------------
+
+__host__ inline bool sm75_fp4_moe_use_det_partial(int M, int K, int top_k) noexcept {
+    if (M <= 0 || K <= 0 || top_k <= 0) return false;
+    // Up to 512 MiB partial buffer (128M floats -> M <= 11,650 for GPT-OSS-120B top_k=4, K=2880)
+    const size_t elems = static_cast<size_t>(top_k) * static_cast<size_t>(M) * static_cast<size_t>(K);
+    return elems <= (128ULL << 20);
+}
 
 __host__ inline size_t sm75_fp4_moe_workspace_bytes(
     int M, int K, int E, int N_inter, int top_k, bool is_nvfp4, MoeExecMode mode) noexcept {
@@ -2934,18 +3005,26 @@ __host__ inline size_t sm75_fp4_moe_workspace_bytes(
     const int64_t max_m_tiles64 = (P <= E) ? P : (E + (P - E) / BM);
     const size_t max_m_tiles = static_cast<size_t>(std::max<int64_t>(1, max_m_tiles64));
     const size_t max_padded_rows = max_m_tiles * BM;
+    const bool det_partial = sm75_fp4_moe_use_det_partial(M, K, top_k);
 
     size_t bytes = 0;
     bytes += align256(max_m_tiles * sizeof(int32_t));      // tile_expert
     bytes += align256(max_m_tiles * sizeof(int32_t));      // tile_valid_rows
     bytes += align256(sizeof(int32_t));                    // num_active_tiles
     bytes += align256(max_padded_rows * sizeof(int32_t));  // padded_token
+    if (det_partial) {
+        bytes += align256(max_padded_rows * sizeof(int32_t));  // padded_dest
+    }
     bytes += align256(max_padded_rows * sizeof(float));    // padded_weight
     if (E > 2048) {
         bytes += align256(static_cast<size_t>(E) * sizeof(int32_t)) * 2;
     }
     bytes += align256(max_padded_rows * N_inter * sizeof(__nv_bfloat16)); // h_padded
-    bytes += align256(static_cast<size_t>(M) * K * sizeof(float));        // out_f32
+    if (det_partial) {
+        bytes += align256(static_cast<size_t>(top_k) * M * K * sizeof(float)); // partial_f32
+    } else {
+        bytes += align256(static_cast<size_t>(M) * K * sizeof(float));        // out_f32
+    }
     if (eff == MoeExecMode::IMMA) {
         const int block_a = is_nvfp4 ? 16 : 32;
         const size_t K_pad = ((K + 63) / 64) * 64;
@@ -3033,14 +3112,14 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
             unsigned int m_chunk = static_cast<unsigned int>(std::min(32768, M - m_base));
             dim3 g1(grid_n13, static_cast<unsigned int>(top_k), m_chunk);
             if (act_type == RawDtype::FP16) {
-                sm75_moe_fp4_w13_act_decode_raw_kernel<IS_NVFP4, RawDtype::FP16><<<g1, 128, 0, stream>>>(
+                sm75_moe_fp4_w13_act_decode_kernel<IS_NVFP4, RawDtype::FP16><<<g1, 128, 0, stream>>>(
                     x_ptr, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                     w13_bias_ptr, w13_bias_dtype, ids_ptr, ids_i64,
                     h_f32, E, M, m_base, top_k, K, N_inter, K_packed, s13_stride,
                     aligned_x16, aligned_w13_128, aligned_s13_u16, split_gate_up,
                     act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
             } else {
-                sm75_moe_fp4_w13_act_decode_raw_kernel<IS_NVFP4, RawDtype::BF16><<<g1, 128, 0, stream>>>(
+                sm75_moe_fp4_w13_act_decode_kernel<IS_NVFP4, RawDtype::BF16><<<g1, 128, 0, stream>>>(
                     x_ptr, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                     w13_bias_ptr, w13_bias_dtype, ids_ptr, ids_i64,
                     h_f32, E, M, m_base, top_k, K, N_inter, K_packed, s13_stride,
@@ -3125,15 +3204,18 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
     int32_t* tile_valid_rows = ws.alloc<int32_t>(max_m_tiles);
     int32_t* num_active_tiles = ws.alloc<int32_t>(1);
     int32_t* padded_token = ws.alloc<int32_t>(max_padded_rows);
+    const bool det_partial = sm75_fp4_moe_use_det_partial(M, K, top_k);
+    int32_t* padded_dest = det_partial ? ws.alloc<int32_t>(max_padded_rows) : nullptr;
     float* padded_weight = ws.alloc<float>(max_padded_rows);
-    if (!tile_expert || !tile_valid_rows || !num_active_tiles || !padded_token || !padded_weight) {
+    if (!tile_expert || !tile_valid_rows || !num_active_tiles || !padded_token || !padded_weight ||
+        (det_partial && !padded_dest)) {
         return cudaErrorMemoryAllocation;
     }
 
     if (E <= 2048) {
         moe_build_schedule_smem_raw_kernel<<<1, 512, 0, stream>>>(
             ids_ptr, ids_i64, wts_ptr, wt_type,
-            tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight,
+            tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_dest, padded_weight,
             M, top_k, E, BM, max_m_tiles);
     } else {
         int32_t* expert_counts = ws.alloc<int32_t>(E);
@@ -3145,20 +3227,29 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
         moe_hist_global_raw_kernel<<<h_grid, 256, 0, stream>>>(ids_ptr, ids_i64, expert_counts, P, E);
         moe_scan_global_raw_kernel<<<1, 512, 0, stream>>>(
             expert_counts, expert_cursors, tile_expert, tile_valid_rows, num_active_tiles,
-            padded_token, padded_weight, E, BM, max_m_tiles);
+            padded_token, padded_dest, padded_weight, E, BM, max_m_tiles);
         moe_scatter_global_raw_kernel<<<h_grid, 256, 0, stream>>>(
-            ids_ptr, ids_i64, wts_ptr, wt_type, expert_cursors, padded_token, padded_weight, P, top_k, E);
+            ids_ptr, ids_i64, wts_ptr, wt_type, expert_cursors, padded_token, padded_dest, padded_weight, P, M, top_k, E);
     }
 
     __nv_bfloat16* h_padded = ws.alloc<__nv_bfloat16>(static_cast<size_t>(max_padded_rows) * N_inter);
     const size_t total_out = static_cast<size_t>(M) * K;
-    float* out_f32 = (out_type == RawDtype::FP32)
-        ? static_cast<float*>(out_ptr)
-        : ws.alloc<float>(total_out);
-    if (!h_padded || !out_f32) return cudaErrorMemoryAllocation;
+    float* w2_out_f32 = nullptr;
+    if (det_partial) {
+        w2_out_f32 = ws.alloc<float>(static_cast<size_t>(top_k) * total_out);
+    } else {
+        w2_out_f32 = (out_type == RawDtype::FP32)
+            ? static_cast<float*>(out_ptr)
+            : ws.alloc<float>(total_out);
+    }
+    if (!h_padded || !w2_out_f32) return cudaErrorMemoryAllocation;
 
-    zero_f32_buffer_raw_kernel<<<static_cast<unsigned int>((total_out + 1023) / 1024), 256, 0, stream>>>(
-        out_f32, total_out);
+    const int32_t* w2_dest_map = det_partial ? padded_dest : padded_token;
+    const bool w2_atomic = !det_partial;
+    if (w2_atomic) {
+        zero_f32_buffer_raw_kernel<<<static_cast<unsigned int>((total_out + 1023) / 1024), 256, 0, stream>>>(
+            w2_out_f32, total_out);
+    }
 
     if (eff_mode == MoeExecMode::HMMA) {
         constexpr int SCALE_BLOCKS_LARGE = IS_NVFP4 ? 2 : 1;
@@ -3181,30 +3272,30 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
             int grid_n13 = (2 * N_inter + BN - 1) / BN;
             unsigned int ctas13 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n13);
             if (act_type == RawDtype::FP16) {
-                sm75_moe_hmma_small_raw_kernel<BM_C, IS_NVFP4, RawDtype::FP16, true>
+                sm75_moe_hmma_small_kernel<BM_C, IS_NVFP4, RawDtype::FP16, true>
                     <<<ctas13, 128, smem_bytes, stream>>>(
                         x_ptr, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                         w13_bias_ptr, w13_bias_dtype, true,
-                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded,
+                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded, true,
                         M, N_inter, K, K_packed, s13_stride, max_m_tiles, grid_n13,
                         aligned_x, aligned_w13_128, split_gate_up, act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
             } else {
-                sm75_moe_hmma_small_raw_kernel<BM_C, IS_NVFP4, RawDtype::BF16, true>
+                sm75_moe_hmma_small_kernel<BM_C, IS_NVFP4, RawDtype::BF16, true>
                     <<<ctas13, 128, smem_bytes, stream>>>(
                         x_ptr, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                         w13_bias_ptr, w13_bias_dtype, true,
-                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded,
+                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded, true,
                         M, N_inter, K, K_packed, s13_stride, max_m_tiles, grid_n13,
                         aligned_x, aligned_w13_128, split_gate_up, act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
             }
 
             int grid_n2 = (K + BN - 1) / BN;
             unsigned int ctas2 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n2);
-            sm75_moe_hmma_small_raw_kernel<BM_C, IS_NVFP4, RawDtype::BF16, false>
+            sm75_moe_hmma_small_kernel<BM_C, IS_NVFP4, RawDtype::BF16, false>
                 <<<ctas2, 128, smem_bytes, stream>>>(
                     h_padded, w2_ptr, s2_ptr, gs2_ptr, gs2_stride, gs2_val,
                     w2_bias_ptr, w2_bias_dtype, apply_w2_bias,
-                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, out_f32,
+                    tile_expert, tile_valid_rows, num_active_tiles, w2_dest_map, padded_weight, w2_out_f32, w2_atomic,
                     max_padded_rows, K, N_inter, N_packed, s2_stride, max_m_tiles, grid_n2,
                     aligned_h, aligned_w2_128, false, 0, 0.0f, 0.0f, 1.0f, 0.0f);
         };
@@ -3224,30 +3315,30 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
             int grid_n13 = (2 * N_inter + BN - 1) / BN;
             unsigned int ctas13 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n13);
             if (act_type == RawDtype::FP16) {
-                sm75_moe_hmma_large_raw_kernel<IS_NVFP4, RawDtype::FP16, true>
+                sm75_moe_hmma_large_kernel<IS_NVFP4, RawDtype::FP16, true>
                     <<<ctas13, 256, smem_bytes, stream>>>(
                         x_ptr, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                         w13_bias_ptr, w13_bias_dtype, true,
-                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded,
+                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded, true,
                         M, N_inter, K, K_packed, s13_stride, max_m_tiles, grid_n13,
                         aligned_x, aligned_w13_64, split_gate_up, act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
             } else {
-                sm75_moe_hmma_large_raw_kernel<IS_NVFP4, RawDtype::BF16, true>
+                sm75_moe_hmma_large_kernel<IS_NVFP4, RawDtype::BF16, true>
                     <<<ctas13, 256, smem_bytes, stream>>>(
                         x_ptr, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                         w13_bias_ptr, w13_bias_dtype, true,
-                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded,
+                        tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded, true,
                         M, N_inter, K, K_packed, s13_stride, max_m_tiles, grid_n13,
                         aligned_x, aligned_w13_64, split_gate_up, act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
             }
 
             int grid_n2 = (K + BN - 1) / BN;
             unsigned int ctas2 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n2);
-            sm75_moe_hmma_large_raw_kernel<IS_NVFP4, RawDtype::BF16, false>
+            sm75_moe_hmma_large_kernel<IS_NVFP4, RawDtype::BF16, false>
                 <<<ctas2, 256, smem_bytes, stream>>>(
                     h_padded, w2_ptr, s2_ptr, gs2_ptr, gs2_stride, gs2_val,
                     w2_bias_ptr, w2_bias_dtype, apply_w2_bias,
-                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, out_f32,
+                    tile_expert, tile_valid_rows, num_active_tiles, w2_dest_map, padded_weight, w2_out_f32, w2_atomic,
                     max_padded_rows, K, N_inter, N_packed, s2_stride, max_m_tiles, grid_n2,
                     aligned_h, aligned_w2_64, false, 0, 0.0f, 0.0f, 1.0f, 0.0f);
         }
@@ -3291,11 +3382,11 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
 
             int grid_n13 = (2 * N_inter + BN - 1) / BN;
             unsigned int ctas13 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n13);
-            sm75_moe_imma_small_raw_kernel<BM_C, IS_NVFP4, true>
+            sm75_moe_imma_small_kernel<BM_C, IS_NVFP4, true>
                 <<<ctas13, 128, smem_bytes, stream>>>(
                     x_s8, scale_x, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                     w13_bias_ptr, w13_bias_dtype, true,
-                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded,
+                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded, true,
                     N_inter, K, K_pad, K_packed, s13_stride, max_m_tiles, grid_n13,
                     aligned_w13_128, split_gate_up, act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
 
@@ -3306,11 +3397,11 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
 
             int grid_n2 = (K + BN - 1) / BN;
             unsigned int ctas2 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n2);
-            sm75_moe_imma_small_raw_kernel<BM_C, IS_NVFP4, false>
+            sm75_moe_imma_small_kernel<BM_C, IS_NVFP4, false>
                 <<<ctas2, 128, smem_bytes, stream>>>(
                     h_s8, scale_h, w2_ptr, s2_ptr, gs2_ptr, gs2_stride, gs2_val,
                     w2_bias_ptr, w2_bias_dtype, apply_w2_bias,
-                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, out_f32,
+                    tile_expert, tile_valid_rows, num_active_tiles, w2_dest_map, padded_weight, w2_out_f32, w2_atomic,
                     K, N_inter, N_inter_pad, N_packed, s2_stride, max_m_tiles, grid_n2,
                     aligned_w2_128, false, 0, 0.0f, 0.0f, 1.0f, 0.0f);
         };
@@ -3328,11 +3419,11 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
 
             int grid_n13 = (2 * N_inter + BN - 1) / BN;
             unsigned int ctas13 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n13);
-            sm75_moe_imma_large_raw_kernel<IS_NVFP4, true>
+            sm75_moe_imma_large_kernel<IS_NVFP4, true>
                 <<<ctas13, 256, smem_bytes, stream>>>(
                     x_s8, scale_x, w13_ptr, s13_ptr, gs13_ptr, gs13_stride, gs13_val,
                     w13_bias_ptr, w13_bias_dtype, true,
-                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded,
+                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, h_padded, true,
                     N_inter, K, K_pad, K_packed, s13_stride, max_m_tiles, grid_n13,
                     aligned_w13_128, split_gate_up, act_kind, gate_softcap, up_softcap, swiglu_alpha, swiglu_limit);
 
@@ -3343,19 +3434,23 @@ __host__ inline cudaError_t launch_sm75_fp4_moe_into(
 
             int grid_n2 = (K + BN - 1) / BN;
             unsigned int ctas2 = static_cast<unsigned int>(static_cast<int64_t>(max_m_tiles) * grid_n2);
-            sm75_moe_imma_large_raw_kernel<IS_NVFP4, false>
+            sm75_moe_imma_large_kernel<IS_NVFP4, false>
                 <<<ctas2, 256, smem_bytes, stream>>>(
                     h_s8, scale_h, w2_ptr, s2_ptr, gs2_ptr, gs2_stride, gs2_val,
                     w2_bias_ptr, w2_bias_dtype, apply_w2_bias,
-                    tile_expert, tile_valid_rows, num_active_tiles, padded_token, padded_weight, out_f32,
+                    tile_expert, tile_valid_rows, num_active_tiles, w2_dest_map, padded_weight, w2_out_f32, w2_atomic,
                     K, N_inter, N_inter_pad, N_packed, s2_stride, max_m_tiles, grid_n2,
                     aligned_w2_128, false, 0, 0.0f, 0.0f, 1.0f, 0.0f);
         }
     }
 
-    if (out_type != RawDtype::FP32) {
+    if (det_partial) {
+        const unsigned int red_blocks = static_cast<unsigned int>((total_out + 255) / 256);
+        reduce_topk_partial_to_out_raw_kernel<<<red_blocks, 256, 0, stream>>>(
+            w2_out_f32, ids_ptr, ids_i64, out_ptr, out_type, E, M, top_k, K);
+    } else if (out_type != RawDtype::FP32) {
         cast_f32_to_out_raw_kernel<<<static_cast<unsigned int>((total_out + 1023) / 1024), 256, 0, stream>>>(
-            out_f32, out_ptr, out_type, static_cast<int64_t>(total_out));
+            w2_out_f32, out_ptr, out_type, static_cast<int64_t>(total_out));
     }
     return cudaGetLastError();
 }
