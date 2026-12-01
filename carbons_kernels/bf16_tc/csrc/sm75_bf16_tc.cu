@@ -26,6 +26,20 @@ __device__ __forceinline__ float exp2_clamped(int exp_unbiased) {
     return __uint_as_float(bits);
 }
 
+__device__ __forceinline__ float rescale_pow2_pair(float raw, float sa, float sb) {
+    // sa and sb are either 0.0f (all-zero block/row sentinel) or exact normal
+    // positive powers of two (2^ea, 2^eb with ea, eb in [-126, 113]).
+    // Adding exponents before scaling via ldexpf avoids BOTH intermediate
+    // scale-product underflow (2^-76 * 2^-76 -> 0) and intermediate
+    // accumulator-times-large-scale overflow (2^28 * 2^106 -> inf).
+    if (sa == 0.0f || sb == 0.0f) {
+        return 0.0f;
+    }
+    const int ea = static_cast<int>((__float_as_uint(sa) >> 23) & 0xFFu) - 127;
+    const int eb = static_cast<int>((__float_as_uint(sb) >> 23) & 0xFFu) - 127;
+    return ldexpf(raw, ea + eb);
+}
+
 __device__ __forceinline__ int compute_vec_shift(uint16_t max_abs_bits) {
     if (max_abs_bits == 0) {
         return 0;
@@ -381,10 +395,10 @@ __global__ __launch_bounds__(THREADS, MIN_BLOCKS) void sm75_pre_vec32_nt_kernel(
                 float sb1 = __ldg(scB_kt + col0 + 1);
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
-                    acc[mi][nsg * 2 + ni][0] = fmaf(tmp[mi][ni][0] * sa_vals[mi][0], sb0, acc[mi][nsg * 2 + ni][0]);
-                    acc[mi][nsg * 2 + ni][1] = fmaf(tmp[mi][ni][1] * sa_vals[mi][0], sb1, acc[mi][nsg * 2 + ni][1]);
-                    acc[mi][nsg * 2 + ni][2] = fmaf(tmp[mi][ni][2] * sa_vals[mi][1], sb0, acc[mi][nsg * 2 + ni][2]);
-                    acc[mi][nsg * 2 + ni][3] = fmaf(tmp[mi][ni][3] * sa_vals[mi][1], sb1, acc[mi][nsg * 2 + ni][3]);
+                    acc[mi][nsg * 2 + ni][0] += rescale_pow2_pair(tmp[mi][ni][0], sa_vals[mi][0], sb0);
+                    acc[mi][nsg * 2 + ni][1] += rescale_pow2_pair(tmp[mi][ni][1], sa_vals[mi][0], sb1);
+                    acc[mi][nsg * 2 + ni][2] += rescale_pow2_pair(tmp[mi][ni][2], sa_vals[mi][1], sb0);
+                    acc[mi][nsg * 2 + ni][3] += rescale_pow2_pair(tmp[mi][ni][3], sa_vals[mi][1], sb1);
                 }
             }
         }
@@ -565,7 +579,7 @@ __global__ __launch_bounds__(256) void rescale_rowcol_epilogue_kernel(
     }
     const int r = static_cast<int>(idx / N);
     const int c = static_cast<int>(idx % N);
-    float v = (in_f32[idx] * __ldg(sA + r)) * __ldg(sB + c);
+    float v = rescale_pow2_pair(in_f32[idx], __ldg(sA + r), __ldg(sB + c));
     if constexpr (OUT_FP32) {
         static_cast<float*>(out_c)[idx] = v;
     } else {
@@ -817,10 +831,10 @@ __global__ __launch_bounds__(THREADS) void sm75_bf16_tc_vec32_kernel(
                 float sb1 = scB_cur[col0 + 1];
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
-                    acc[mi][ng * 4 + ni][0] = fmaf(tmp[mi][ni][0] * sa_vals[mi][0], sb0, acc[mi][ng * 4 + ni][0]);
-                    acc[mi][ng * 4 + ni][1] = fmaf(tmp[mi][ni][1] * sa_vals[mi][0], sb1, acc[mi][ng * 4 + ni][1]);
-                    acc[mi][ng * 4 + ni][2] = fmaf(tmp[mi][ni][2] * sa_vals[mi][1], sb0, acc[mi][ng * 4 + ni][2]);
-                    acc[mi][ng * 4 + ni][3] = fmaf(tmp[mi][ni][3] * sa_vals[mi][1], sb1, acc[mi][ng * 4 + ni][3]);
+                    acc[mi][ng * 4 + ni][0] += rescale_pow2_pair(tmp[mi][ni][0], sa_vals[mi][0], sb0);
+                    acc[mi][ng * 4 + ni][1] += rescale_pow2_pair(tmp[mi][ni][1], sa_vals[mi][0], sb1);
+                    acc[mi][ng * 4 + ni][2] += rescale_pow2_pair(tmp[mi][ni][2], sa_vals[mi][1], sb0);
+                    acc[mi][ng * 4 + ni][3] += rescale_pow2_pair(tmp[mi][ni][3], sa_vals[mi][1], sb1);
                 }
             }
         }
@@ -1792,9 +1806,9 @@ __global__ __launch_bounds__(256) void fused_base_lora_epilogue_kernel(
     const int m = static_cast<int>(idx / N);
     const int n = static_cast<int>(idx % N);
 
-    float v = c_lora_f32[idx] * (lora_scaling * __ldg(s_a2 + m) * __ldg(s_b2 + n));
+    float v = rescale_pow2_pair(c_lora_f32[idx], __ldg(s_a2 + m), __ldg(s_b2 + n)) * lora_scaling;
     if (c_base_f32 != nullptr) {
-        v += c_base_f32[idx] * (__ldg(s_a1 + m) * __ldg(s_b1 + n));
+        v += rescale_pow2_pair(c_base_f32[idx], __ldg(s_a1 + m), __ldg(s_b1 + n));
     } else if (y_base_bf16 != nullptr) {
         v += bf16_bits_to_f32(y_base_bf16[idx]);
     }
@@ -2660,8 +2674,8 @@ __global__ __launch_bounds__(256) void rescale_rowcol_bias_res_epilogue_kernel(
         const size_t c0 = idx0 % n_sz;
         const float sa = __ldg(sA + r);
         const float2 raw2 = *reinterpret_cast<const float2*>(in_f32 + idx0);
-        float v0 = (raw2.x * sa) * __ldg(sB + c0);
-        float v1 = (raw2.y * sa) * __ldg(sB + c0 + 1);
+        float v0 = rescale_pow2_pair(raw2.x, sa, __ldg(sB + c0));
+        float v1 = rescale_pow2_pair(raw2.y, sa, __ldg(sB + c0 + 1));
         if (bias_ptr != nullptr) {
             v0 += load_lora_elem(bias_ptr, c0, bias_dt);
             v1 += load_lora_elem(bias_ptr, c0 + 1, bias_dt);
@@ -2691,7 +2705,7 @@ __global__ __launch_bounds__(256) void rescale_rowcol_bias_res_epilogue_kernel(
         if (idx >= total) return;
         const size_t r = idx / n_sz;
         const size_t c = idx % n_sz;
-        float v = (in_f32[idx] * __ldg(sA + r)) * __ldg(sB + c);
+        float v = rescale_pow2_pair(in_f32[idx], __ldg(sA + r), __ldg(sB + c));
         if (bias_ptr != nullptr) {
             v += load_lora_elem(bias_ptr, c, bias_dt);
         }
@@ -2729,7 +2743,7 @@ __global__ __launch_bounds__(256) void rescale_rowcol_split3_epilogue_kernel(
 
     const size_t r = idx / n_sz;
     const size_t c = idx % n_sz;
-    float v = (in_f32[idx] * __ldg(sA + r)) * __ldg(sB + c);
+    float v = rescale_pow2_pair(in_f32[idx], __ldg(sA + r), __ldg(sB + c));
     if (bias_ptr != nullptr) {
         v += load_lora_elem(bias_ptr, c, bias_dt);
     }
@@ -2787,12 +2801,16 @@ __global__ __launch_bounds__(THREADS) void rescale_swiglu_rowscale_pack_reg_kern
             const float4 su1 = __ldg(reinterpret_cast<const float4*>(sb_up + c + 4));
 
             float gf[8] = {
-                (g0.x * sa) * sg0.x, (g0.y * sa) * sg0.y, (g0.z * sa) * sg0.z, (g0.w * sa) * sg0.w,
-                (g1.x * sa) * sg1.x, (g1.y * sa) * sg1.y, (g1.z * sa) * sg1.z, (g1.w * sa) * sg1.w
+                rescale_pow2_pair(g0.x, sa, sg0.x), rescale_pow2_pair(g0.y, sa, sg0.y),
+                rescale_pow2_pair(g0.z, sa, sg0.z), rescale_pow2_pair(g0.w, sa, sg0.w),
+                rescale_pow2_pair(g1.x, sa, sg1.x), rescale_pow2_pair(g1.y, sa, sg1.y),
+                rescale_pow2_pair(g1.z, sa, sg1.z), rescale_pow2_pair(g1.w, sa, sg1.w)
             };
             float uf[8] = {
-                (u0.x * sa) * su0.x, (u0.y * sa) * su0.y, (u0.z * sa) * su0.z, (u0.w * sa) * su0.w,
-                (u1.x * sa) * su1.x, (u1.y * sa) * su1.y, (u1.z * sa) * su1.z, (u1.w * sa) * su1.w
+                rescale_pow2_pair(u0.x, sa, su0.x), rescale_pow2_pair(u0.y, sa, su0.y),
+                rescale_pow2_pair(u0.z, sa, su0.z), rescale_pow2_pair(u0.w, sa, su0.w),
+                rescale_pow2_pair(u1.x, sa, su1.x), rescale_pow2_pair(u1.y, sa, su1.y),
+                rescale_pow2_pair(u1.z, sa, su1.z), rescale_pow2_pair(u1.w, sa, su1.w)
             };
             if (bias_ptr != nullptr) {
                 #pragma unroll
@@ -2863,8 +2881,8 @@ __global__ __launch_bounds__(256) void rescale_swiglu_rowscale_pack_stream_kerne
 
     uint16_t m = 0u;
     for (int64_t c = tid; c < mlp; c += 256) {
-        float gv = (r_gate[c] * sa) * __ldg(sB_gu + c);
-        float uv = (r_up[c] * sa) * __ldg(sB_gu + mlp + c);
+        float gv = rescale_pow2_pair(r_gate[c], sa, __ldg(sB_gu + c));
+        float uv = rescale_pow2_pair(r_up[c], sa, __ldg(sB_gu + mlp + c));
         if (bias_ptr != nullptr) {
             gv += load_lora_elem(bias_ptr, static_cast<size_t>(c), bias_dt);
             uv += load_lora_elem(bias_ptr, static_cast<size_t>(mlp + c), bias_dt);
@@ -2888,8 +2906,8 @@ __global__ __launch_bounds__(256) void rescale_swiglu_rowscale_pack_stream_kerne
     const float inv_s = s_inv;
 
     for (int64_t c = tid; c < mlp; c += 256) {
-        float gv = (r_gate[c] * sa) * __ldg(sB_gu + c);
-        float uv = (r_up[c] * sa) * __ldg(sB_gu + mlp + c);
+        float gv = rescale_pow2_pair(r_gate[c], sa, __ldg(sB_gu + c));
+        float uv = rescale_pow2_pair(r_up[c], sa, __ldg(sB_gu + mlp + c));
         if (bias_ptr != nullptr) {
             gv += load_lora_elem(bias_ptr, static_cast<size_t>(c), bias_dt);
             uv += load_lora_elem(bias_ptr, static_cast<size_t>(mlp + c), bias_dt);
